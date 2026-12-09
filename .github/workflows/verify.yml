@@ -29,6 +29,9 @@ jobs:
       - name: Tests
         run: make test
 
+      - name: Prompt dump contract
+        run: make test-dumpprompt
+
       - name: Holdout benchmark
         run: make holdout
 

@@ -1,0 +1,100 @@
+bool belya_agent_load_session(BelyaAgent *agent, const char *session_id) {
+    if (!agent || !agent->db || !session_id) return false;
+
+    sqlite3_stmt *stmt;
+    const char *sql = "SELECT idx, role, content, tool_call_id, tool_calls_json FROM session_messages WHERE session_id = ? ORDER BY idx ASC;";
+    if (sqlite3_prepare_v2(agent->db, sql, -1, &stmt, NULL) != SQLITE_OK) return false;
+
+    sqlite3_bind_text(stmt, 1, session_id, -1, SQLITE_STATIC);
+
+    // Temporarily collect messages
+    size_t count = 0;
+    size_t cap = 32;
+    BelyaMessage *loaded = calloc(cap, sizeof(BelyaMessage));
+    if (!loaded) {
+        sqlite3_finalize(stmt);
+        return false;
+    }
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (count >= cap) {
+            cap *= 2;
+            BelyaMessage *more = realloc(loaded, sizeof(BelyaMessage) * cap);
+            if (!more) {
+                for (size_t cl = 0; cl < count; cl++) {
+                    free(loaded[cl].role);
+                    free(loaded[cl].content);
+                    if (loaded[cl].tool_call_id) free(loaded[cl].tool_call_id);
+                    if (loaded[cl].tool_calls) {
+                        for (size_t tk = 0; tk < loaded[cl].tool_call_count; tk++) {
+                            free(loaded[cl].tool_calls[tk].id);
+                            free(loaded[cl].tool_calls[tk].name);
+                            free(loaded[cl].tool_calls[tk].arguments_json);
+                        }
+                        free(loaded[cl].tool_calls);
+                    }
+                }
+                free(loaded);
+                sqlite3_finalize(stmt);
+                return false;
+            }
+            loaded = more;
+        }
+
+        const char *role = (const char *)sqlite3_column_text(stmt, 1);
+        const char *content = (const char *)sqlite3_column_text(stmt, 2);
+        const char *t_id = (const char *)sqlite3_column_text(stmt, 3);
+        const char *tc_json = (const char *)sqlite3_column_text(stmt, 4);
+
+        BelyaMessage *m = &loaded[count++];
+        memset(m, 0, sizeof(BelyaMessage));
+        m->role = xstrdup(role ? role : "user");
+        m->content = xstrdup(content ? content : "");
+        if (t_id && strlen(t_id) > 0) m->tool_call_id = xstrdup(t_id);
+
+        if (tc_json && strlen(tc_json) > 0) {
+            JsonValue *tc_arr = json_parse(tc_json);
+            if (tc_arr && tc_arr->type == JSON_ARRAY && tc_arr->u.array.count > 0) {
+                m->tool_call_count = tc_arr->u.array.count;
+                m->tool_calls = calloc(m->tool_call_count, sizeof(ModelParsedToolCall));
+                if (m->tool_calls) {
+                    for (size_t k = 0; k < m->tool_call_count; k++) {
+                        JsonValue *tc_o = tc_arr->u.array.items[k];
+                        const char *tid = json_obj_get_str(tc_o, "id");
+                        const char *tname = json_obj_get_str(tc_o, "name");
+                        const char *targs = json_obj_get_str(tc_o, "arguments");
+                        m->tool_calls[k].id = xstrdup(tid ? tid : "");
+                        m->tool_calls[k].name = xstrdup(tname ? tname : "");
+                        m->tool_calls[k].arguments_json = xstrdup(targs ? targs : "{}");
+                    }
+                } else {
+                    m->tool_call_count = 0;
+                }
+            }
+            if (tc_arr) json_free(tc_arr);
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    if (count == 0) {
+        free(loaded);
+        return false;
+    }
+
+    // Free existing messages in agent
+    for (size_t i = 0; i < agent->msg_count; i++) {
+        free_single_message(&agent->messages[i]);
+    }
+    free(agent->messages);
+
+    agent->messages = loaded;
+    agent->msg_count = count;
+    agent->msg_cap = cap;
+
+    char load_summary[256];
+    snprintf(load_summary, sizeof(load_summary), "Session '%s' restored (%zu messages)", session_id, count);
+    belya_agent_log_timeline(agent, "session_loaded", load_summary);
+
+    return true;
+}
+
