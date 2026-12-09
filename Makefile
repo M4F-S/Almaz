@@ -24,6 +24,11 @@ TEST_SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontma
 TEST_TARGET = almaz_test
 MCP_HTTP_TEST_TARGET = build/test_mcp_http
 
+# Drives the real agent loop (request builder, JSON/SSE decode, tool-call
+# parsing) against a scripted local model instead of a live provider.
+LOOP_SRCS = $(filter-out test_suite.c,$(TEST_SRCS)) tests/test_agent_loop.c
+LOOP_TARGET = build/test_agent_loop
+
 HOLDOUT_SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c test_holdout.c
 HOLDOUT_TARGET = almaz_holdout
 
@@ -62,6 +67,26 @@ test-dumpprompt: $(TARGET)
 test: $(TEST_TARGET) $(MCP_HTTP_TEST_TARGET)
 	./$(TEST_TARGET)
 	./$(MCP_HTTP_TEST_TARGET)
+
+# Ephemeral port + readiness probe: a fixed port and a blind sleep fail
+# whenever anything else on the host is bound there.
+test-loop: $(LOOP_TARGET)
+	@port=$$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'); \
+	  python3 tests/mock_model_server.py --port $$port --script tests/loop_script.json & \
+	  pid=$$!; \
+	  for i in $$(seq 1 60); do \
+	    if python3 -c "import socket,sys;s=socket.socket();s.settimeout(0.2);sys.exit(0 if s.connect_ex(('127.0.0.1',$$port))==0 else 1)"; then break; fi; \
+	    sleep 0.1; \
+	  done; \
+	  MODEL_MOCK_URL=http://127.0.0.1:$$port/v1/chat/completions ./$(LOOP_TARGET); \
+	  rc=$$?; kill $$pid 2>/dev/null; wait $$pid 2>/dev/null; exit $$rc
+
+$(LOOP_TARGET): $(LOOP_SRCS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I. -o $@ $(LOOP_SRCS) $(LIBS)
+
+# One command for the release gate (CI runs the same set, in the same order).
+verify: test test-cron test-dumpprompt test-loop
+	@echo "verify: all targets passed"
 
 $(MCP_HTTP_TEST_TARGET): mcp_http_selftest.c mcp_http.c mcp_client.c minijson.c mcp_http.h mcp_client.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ mcp_http_selftest.c mcp_http.c mcp_client.c minijson.c $(LIBS)

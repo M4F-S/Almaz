@@ -38,6 +38,13 @@ static inline int landlock_restrict_self(const int ruleset_fd, const __u32 flags
 #endif
 
 static BelyaHarness *g_harness = NULL;
+
+/* A tool callback that returns NULL produced no observation at all. Treating
+   that as "Success" made a failed tool indistinguishable from a no-op, so the
+   dispatch loops report it as an error instead. */
+const char *belya_tool_result_or_error(const char *obs) {
+    return obs ? obs : "Error: tool returned no result.";
+}
 const char *g_active_custom_script_path = NULL;
 
 BelyaHarness *belya_harness_get_active(void) {
@@ -2366,7 +2373,7 @@ char *belya_agency_dispatch_subagent(BelyaHarness *parent_harness, const char *r
 
                     char *breaker_alert = NULL;
                     bool tripped = belya_harness_record_tool_observation(sub_harness, tc->name, tc->arguments_json, obs, &breaker_alert);
-                    const char *final_obs = breaker_alert ? breaker_alert : (obs ? obs : "Success");
+                    const char *final_obs = breaker_alert ? breaker_alert : belya_tool_result_or_error(obs);
 
                     belya_agent_add_tool_result(sub_agent, tc->id, tc->name, final_obs);
                     dyn_str_appendf(&tool_log, "• [%s](%s) => %s\n", tc->name, tc->arguments_json ? tc->arguments_json : "", final_obs ? final_obs : "");
@@ -4328,7 +4335,7 @@ static char *tool_define_tool(BelyaAgent *agent, const JsonValue *args) {
 }
 
 bool belya_harness_define_custom_tool(BelyaHarness *h, const char *name, const char *desc, JsonValue *params, const char *script_body) {
-    if (!h || !name || !script_body || h->tool_count >= 64) {
+    if (!h || !name || !script_body || h->tool_count >= BELYA_HARNESS_MAX_TOOLS) {
         if (params) json_free(params);
         return false;
     }
@@ -4413,7 +4420,7 @@ void belya_harness_load_custom_tools(BelyaHarness *h) {
                         const char *s_path = json_obj_get_str(meta, "script_path");
                         JsonValue *t_schema = json_obj_get(meta, "parameters");
 
-                        if (t_name && s_path && h->tool_count < 64) {
+                        if (t_name && s_path && h->tool_count < BELYA_HARNESS_MAX_TOOLS) {
                             // Check if already registered
                             bool exists = false;
                             for (size_t k = 0; k < h->tool_count; k++) {
@@ -5401,7 +5408,7 @@ BelyaHarness *belya_harness_init_worker(BelyaAgent *agent, const char *worktree_
 }
 
 void belya_harness_register_tool(BelyaHarness *h, const char *name, const char *desc, JsonValue *params, SecurityLevel sec, BelyaToolCallback fn) {
-    if (h->tool_count >= 64) {
+    if (h->tool_count >= BELYA_HARNESS_MAX_TOOLS) {
         if (params) json_free(params);
         return;
     }
@@ -5448,7 +5455,7 @@ bool belya_harness_connect_mcp(BelyaHarness *h, const char *server_cmd) {
         const char *t_desc = json_obj_get_str(t, "description");
         JsonValue *t_schema = json_obj_get(t, "inputSchema");
 
-        if (t_name && h->tool_count < 64) {
+        if (t_name && h->tool_count < BELYA_HARNESS_MAX_TOOLS) {
             /* R2 (2026-10-11): discovered MCP tools must respect the tool
                whitelist. An empty whitelist keeps the harness unrestricted --
                parity with the native registration path (REGISTER_IF_PERMITTED). */
@@ -5552,8 +5559,8 @@ bool belya_harness_load_mcp_config(BelyaHarness *h, const char *config_path) {
             fprintf(stderr, "\033[1;33m[MCP] Reached maximum MCP servers limit (8). Skipping remaining entries.\033[0m\n");
             break;
         }
-        if (h->tool_count >= 64) {
-            fprintf(stderr, "\033[1;33m[MCP] Reached maximum tool limit (64). Skipping remaining entries.\033[0m\n");
+        if (h->tool_count >= BELYA_HARNESS_MAX_TOOLS) {
+            fprintf(stderr, "\033[1;33m[MCP] Reached maximum tool limit (%d). Skipping remaining entries.\033[0m\n", BELYA_HARNESS_MAX_TOOLS);
             break;
         }
 
@@ -8218,7 +8225,7 @@ void belya_harness_execute_turn(BelyaHarness *h, const char *prompt) {
 
                 char *breaker_alert = NULL;
                 bool tripped = belya_harness_record_tool_observation(h, tc->name, tc->arguments_json, observation, &breaker_alert);
-                const char *final_obs = breaker_alert ? breaker_alert : (observation ? observation : "Success");
+                const char *final_obs = breaker_alert ? breaker_alert : belya_tool_result_or_error(observation);
 
                 BelyaHookResult post_hook = belya_run_lifecycle_hook(h, BELYA_HOOK_POST_TOOL_USE, tc->name, tc->arguments_json, final_obs);
                 belya_hook_result_free(&post_hook);

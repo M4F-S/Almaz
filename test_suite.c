@@ -5234,6 +5234,81 @@ static void test_version_reports_build(void) {
     printf("  -> %s PASSED\n", v);
 }
 
+/* A tool callback that returns NULL produced no observation at all. The three
+   dispatch loops used to print "Success" for it, so a failed tool was
+   indistinguishable from a no-op. */
+void test_tool_result_fallback_is_error(void) {
+    printf("[Test] A tool that returns nothing is reported as an error...\n");
+    assert(strcmp(belya_tool_result_or_error("ok output"), "ok output") == 0);
+    const char *err = belya_tool_result_or_error(NULL);
+    assert(err != NULL);
+    assert(strncmp(err, "Error:", 6) == 0);
+    assert(strstr(err, "Success") == NULL);
+
+    /* Regression lock: the literal fallback must not come back in either
+       dispatch file. Skipped (not failed) when the suite runs outside the
+       repo root, where the sources are not readable. */
+    const char *files[2] = {"belya_harness.c", "telegram_adapter.c"};
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(files[i], "r");
+        if (!f) continue;
+        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); continue; }
+        long n = ftell(f);
+        if (n < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); continue; }
+        char *buf = malloc((size_t)n + 1);
+        assert(buf != NULL);
+        size_t got = fread(buf, 1, (size_t)n, f);
+        buf[got] = '\0';
+        fclose(f);
+        assert(strstr(buf, ": \"Success\"") == NULL);
+        free(buf);
+    }
+    printf("  -> Null tool observation is an error PASSED\n");
+}
+
+static char *probe_tool_cb(BelyaAgent *agent, const JsonValue *args) {
+    (void)agent;
+    (void)args;
+    char *s = malloc(8);
+    if (s) snprintf(s, 8, "probe");
+    return s;
+}
+
+/* The registry holds BELYA_HARNESS_MAX_TOOLS entries; the guards used to stop
+   at a hardcoded 64, so define_tool refused and MCP tools were crowded out
+   while 32 slots sat unused. */
+void test_harness_tool_ceiling(void) {
+    printf("[Test] Tool registry ceiling matches the array capacity...\n");
+    ModelGateway *gw = model_gateway_init("http://localhost:11434/v1/chat/completions", "none", "hermes-3");
+    BelyaAgent *agent = belya_agent_init(gw, ":memory:", "Test");
+    BelyaHarness *h = belya_harness_init(agent);
+    assert(h != NULL);
+
+    size_t added = 0;
+    while (h->tool_count < BELYA_HARNESS_MAX_TOOLS) {
+        char name[64];
+        snprintf(name, sizeof name, "probe_tool_%zu", added);
+        JsonValue *params = json_create_object();
+        json_obj_add(params, "type", json_create_string("object"));
+        size_t before = h->tool_count;
+        belya_harness_register_tool(h, name, "probe", params, PERM_ALLOW, probe_tool_cb);
+        if (h->tool_count == before) break;
+        added++;
+    }
+    /* Holds only without the old 64 cap: the registry must fill to capacity. */
+    assert(h->tool_count == BELYA_HARNESS_MAX_TOOLS);
+    assert(h->agent->schema_count == h->tool_count);
+
+    size_t full = h->tool_count;
+    JsonValue *extra = json_create_object();
+    belya_harness_register_tool(h, "probe_tool_overflow", "probe", extra, PERM_ALLOW, probe_tool_cb);
+    assert(h->tool_count == full);
+
+    belya_harness_free(h);
+    model_gateway_free(gw);
+    printf("  -> Tool registry ceiling PASSED\n");
+}
+
 int main(void) {
     printf("\n================ Running Almaz Super Strict Test Suite ================\n");
     test_dyn_string();
@@ -5242,6 +5317,8 @@ int main(void) {
     test_agent_memory_and_rules();
     test_session_checkpointing();
     test_self_tooling_define_tool();
+    test_tool_result_fallback_is_error();
+    test_harness_tool_ceiling();
     test_harness_tools_and_patches();
     test_telegram_adapter();
     test_preflight_compiler_watchdog();
