@@ -49,6 +49,11 @@ $(WATCHDOG_TARGET): watchdog.c
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# Scheduler contract: a job's schedule decides when it fires.
+test-cron: $(TARGET)
+	$(CC) $(CFLAGS) -I. -o $(BUILD_DIR)/test_cron tests/test_cron.c $$(ls *.o | grep -v '^main.o$$') $(LIBS)
+	./$(BUILD_DIR)/test_cron
+
 # Phase 5a parity: --dump-prompt must reproduce a recorded turn without a model
 # call, without touching the session DB, and deterministically across runs.
 test-dumpprompt: $(TARGET)
