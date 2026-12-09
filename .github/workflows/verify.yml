@@ -35,6 +35,9 @@ jobs:
       - name: Scheduler contract
         run: make test-cron
 
+      - name: Agent loop (mocked model)
+        run: make test-loop
+
       - name: Holdout benchmark
         run: make holdout
 

@@ -2,6 +2,7 @@
 #define BELYA_HARNESS_H
 
 #include "belya_agent.h"
+#include "belya_common.h"
 #include "linenoise.h"
 #include "mcp_client.h"
 #include "terminal_tui.h"
@@ -120,7 +121,7 @@ typedef struct BelyaWorkerVTable {
 
 struct BelyaHarness {
     BelyaAgent *agent;
-    BelyaRegisteredTool tools[96];
+    BelyaRegisteredTool tools[BELYA_HARNESS_MAX_TOOLS];
     size_t tool_count;
     char cwd[4096];
     MCPClient *mcp_servers[8];
@@ -193,6 +194,9 @@ bool belya_agency_triage(BelyaHarness *harness, const char *user_input, char ***
 char *belya_agency_execute_pipeline(BelyaHarness *harness, const char *prompt, const char **pipeline, size_t count);
 
 void belya_harness_register_tool(BelyaHarness *h, const char *name, const char *desc, JsonValue *params, SecurityLevel sec, BelyaToolCallback fn);
+/* NULL observations become an error string: a tool that returned nothing is a
+   failure, never a silent no-op reported as success. */
+const char *belya_tool_result_or_error(const char *obs);
 bool belya_harness_define_custom_tool(BelyaHarness *h, const char *name, const char *desc, JsonValue *params, const char *script_body);
 void belya_harness_load_custom_tools(BelyaHarness *h);
 bool belya_harness_connect_mcp(BelyaHarness *h, const char *server_cmd);
