@@ -2041,7 +2041,10 @@ static char *tool_run_test_cycle(BelyaAgent *agent, const JsonValue *args) {
     pfd.fd = pipe_fds[0];
     pfd.events = POLLIN;
 
-    int timeout_ms = 45000;
+    /* Default 45 s could not run this repo's own gate; configurable now. */
+    const char *tc_env = getenv("TEST_CYCLE_TIMEOUT");
+    int tc_sec = (tc_env && atoi(tc_env) > 0) ? atoi(tc_env) : 300;
+    int timeout_ms = tc_sec * 1000;
     while (timeout_ms > 0) {
         int poll_res = poll(&pfd, 1, 200);
         if (poll_res > 0) {
@@ -2068,7 +2071,9 @@ static char *tool_run_test_cycle(BelyaAgent *agent, const JsonValue *args) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, 0);
         dyn_str_free(&raw_out);
-        return xstrdup("Error: Test execution timed out (exceeded 45.0s limit). Process terminated.");
+        char tmsg[128];
+        snprintf(tmsg, sizeof(tmsg), "Error: Test execution timed out (exceeded %ds limit). Process terminated.", tc_sec);
+        return xstrdup(tmsg);
     }
 
     waitpid(pid, &status, 0);
