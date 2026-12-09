@@ -1559,81 +1559,126 @@ bool belya_agent_save_session(BelyaAgent *agent, const char *session_id, const c
     return true;
 }
 
-bool belya_agent_load_session(BelyaAgent *agent, const char *session_id) {
-    if (!agent || !agent->db || !session_id) return false;
+/* ---- session loading (shared by resume and --dump-prompt) ---- */
 
-    sqlite3_stmt *stmt;
-    const char *sql = "SELECT idx, role, content, tool_call_id, tool_calls_json FROM session_messages WHERE session_id = ? ORDER BY idx ASC;";
-    if (sqlite3_prepare_v2(agent->db, sql, -1, &stmt, NULL) != SQLITE_OK) return false;
+/* Convert one stored row into a BelyaMessage. 1 = ok, -1 = OOM/malformed. */
+static int message_from_row(BelyaMessage *m, const char *role, const char *content,
+                            const char *tool_call_id, const char *tool_calls_json) {
+    memset(m, 0, sizeof(*m));
+    m->role = xstrdup(role && *role ? role : "user");
+    m->content = xstrdup(content ? content : "");
+    if (!m->role || !m->content) return -1;
+    if (tool_call_id && *tool_call_id) m->tool_call_id = xstrdup(tool_call_id);
+    if (!tool_calls_json || !*tool_calls_json) return 1;
 
-    sqlite3_bind_text(stmt, 1, session_id, -1, SQLITE_STATIC);
+    JsonValue *arr = json_parse(tool_calls_json);
+    if (!arr) return 1;
+    if (arr->type == JSON_ARRAY && arr->u.array.count > 0) {
+        m->tool_call_count = arr->u.array.count;
+        m->tool_calls = calloc(m->tool_call_count, sizeof(ModelParsedToolCall));
+        if (!m->tool_calls) {
+            json_free(arr);
+            return -1;
+        }
+        for (size_t k = 0; k < m->tool_call_count; k++) {
+            JsonValue *tc = arr->u.array.items[k];
+            const char *id = NULL, *name = NULL, *args = NULL;
+            if (tc && tc->type == JSON_OBJECT) {
+                id = json_obj_get_str(tc, "id");
+                name = json_obj_get_str(tc, "name");
+                args = json_obj_get_str(tc, "arguments");
+            }
+            m->tool_calls[k].id = xstrdup(id ? id : "");
+            m->tool_calls[k].name = xstrdup(name ? name : "");
+            m->tool_calls[k].arguments_json = xstrdup(args ? args : "{}");
+        }
+    }
+    json_free(arr);
+    return 1;
+}
 
-    // Temporarily collect messages
-    size_t count = 0;
-    size_t cap = 32;
-    BelyaMessage *loaded = calloc(cap, sizeof(BelyaMessage));
-    if (!loaded) {
-        sqlite3_finalize(stmt);
-        return false;
+static void free_message_array(BelyaMessage *msgs, size_t count) {
+    for (size_t i = 0; i < count; i++) free_single_message(&msgs[i]);
+    free(msgs);
+}
+
+/* Install freshly loaded history, keeping the system prompt of THIS process:
+   a resumed conversation must not resurrect the prompt it was created with, or
+   a prompt fix never reaches an existing chat (dump mode relies on the same
+   rule: it compares today's prompt against yesterday's transcript). */
+static void swap_in_loaded_messages(BelyaAgent *agent, BelyaMessage *loaded, size_t count, size_t cap) {
+    char *current_system = NULL;
+    if (agent->msg_count > 0 && agent->messages[0].role &&
+        strcmp(agent->messages[0].role, "system") == 0 &&
+        agent->messages[0].content) {
+        current_system = xstrdup(agent->messages[0].content);
     }
 
+    for (size_t i = 0; i < agent->msg_count; i++) free_single_message(&agent->messages[i]);
+    free(agent->messages);
+
+    agent->messages = loaded;
+    agent->msg_count = count;
+    agent->msg_cap = cap;
+
+    if (current_system) {
+        if (agent->msg_count > 0 && agent->messages[0].role &&
+            strcmp(agent->messages[0].role, "system") == 0) {
+            free(agent->messages[0].content);
+            agent->messages[0].content = current_system;
+        } else {
+            free(current_system);
+        }
+    }
+}
+
+/* Read rows through `sql` (column order: ord, role, content, tool_call_id,
+   tool_calls_json) and install them. max_user_turns > 0 keeps the history
+   through the Nth user row inclusive and drops everything after it. */
+static bool load_session_rows(BelyaAgent *agent, sqlite3 *db, const char *sql,
+                              const char *session_id, size_t max_user_turns) {
+    if (!agent || !db || !session_id || !sql) return false;
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, session_id, -1, SQLITE_STATIC);
+
+    size_t count = 0;
+    size_t cap = 32;
+    size_t user_seen = 0;
+    BelyaMessage *loaded = calloc(cap, sizeof(BelyaMessage));
+    if (!loaded) { sqlite3_finalize(stmt); return false; }
+
     while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *role = (const char *)sqlite3_column_text(stmt, 1);
+        if (max_user_turns > 0 && role && strcmp(role, "user") == 0) {
+            if (user_seen >= max_user_turns) break;   /* past the requested turn */
+            user_seen++;
+        }
         if (count >= cap) {
-            cap *= 2;
-            BelyaMessage *more = realloc(loaded, sizeof(BelyaMessage) * cap);
+            size_t ncap = cap * 2;
+            BelyaMessage *more = realloc(loaded, sizeof(BelyaMessage) * ncap);
             if (!more) {
-                for (size_t cl = 0; cl < count; cl++) {
-                    free(loaded[cl].role);
-                    free(loaded[cl].content);
-                    if (loaded[cl].tool_call_id) free(loaded[cl].tool_call_id);
-                    if (loaded[cl].tool_calls) {
-                        for (size_t tk = 0; tk < loaded[cl].tool_call_count; tk++) {
-                            free(loaded[cl].tool_calls[tk].id);
-                            free(loaded[cl].tool_calls[tk].name);
-                            free(loaded[cl].tool_calls[tk].arguments_json);
-                        }
-                        free(loaded[cl].tool_calls);
-                    }
-                }
-                free(loaded);
+                free_message_array(loaded, count);
                 sqlite3_finalize(stmt);
                 return false;
             }
             loaded = more;
+            cap = ncap;
         }
-
-        const char *role = (const char *)sqlite3_column_text(stmt, 1);
-        const char *content = (const char *)sqlite3_column_text(stmt, 2);
-        const char *t_id = (const char *)sqlite3_column_text(stmt, 3);
-        const char *tc_json = (const char *)sqlite3_column_text(stmt, 4);
-
-        BelyaMessage *m = &loaded[count++];
-        memset(m, 0, sizeof(BelyaMessage));
-        m->role = xstrdup(role ? role : "user");
-        m->content = xstrdup(content ? content : "");
-        if (t_id && strlen(t_id) > 0) m->tool_call_id = xstrdup(t_id);
-
-        if (tc_json && strlen(tc_json) > 0) {
-            JsonValue *tc_arr = json_parse(tc_json);
-            if (tc_arr && tc_arr->type == JSON_ARRAY && tc_arr->u.array.count > 0) {
-                m->tool_call_count = tc_arr->u.array.count;
-                m->tool_calls = calloc(m->tool_call_count, sizeof(ModelParsedToolCall));
-                if (m->tool_calls) {
-                    for (size_t k = 0; k < m->tool_call_count; k++) {
-                        JsonValue *tc_o = tc_arr->u.array.items[k];
-                        const char *tid = json_obj_get_str(tc_o, "id");
-                        const char *tname = json_obj_get_str(tc_o, "name");
-                        const char *targs = json_obj_get_str(tc_o, "arguments");
-                        m->tool_calls[k].id = xstrdup(tid ? tid : "");
-                        m->tool_calls[k].name = xstrdup(tname ? tname : "");
-                        m->tool_calls[k].arguments_json = xstrdup(targs ? targs : "{}");
-                    }
-                } else {
-                    m->tool_call_count = 0;
-                }
-            }
-            if (tc_arr) json_free(tc_arr);
+        if (message_from_row(&loaded[count],
+                             role,
+                             (const char *)sqlite3_column_text(stmt, 2),
+                             (const char *)sqlite3_column_text(stmt, 3),
+                             (const char *)sqlite3_column_text(stmt, 4)) != 1) {
+            free_message_array(loaded, count + 1);
+            sqlite3_finalize(stmt);
+            return false;
         }
+        count++;
+        /* The prompt for turn N ends on its user message: stop there. */
+        if (max_user_turns > 0 && role && strcmp(role, "user") == 0 &&
+            user_seen >= max_user_turns) break;
     }
     sqlite3_finalize(stmt);
 
@@ -1642,21 +1687,112 @@ bool belya_agent_load_session(BelyaAgent *agent, const char *session_id) {
         return false;
     }
 
-    // Free existing messages in agent
-    for (size_t i = 0; i < agent->msg_count; i++) {
-        free_single_message(&agent->messages[i]);
-    }
-    free(agent->messages);
-
-    agent->messages = loaded;
-    agent->msg_count = count;
-    agent->msg_cap = cap;
-
-    char load_summary[256];
-    snprintf(load_summary, sizeof(load_summary), "Session '%s' restored (%zu messages)", session_id, count);
-    belya_agent_log_timeline(agent, "session_loaded", load_summary);
-
+    swap_in_loaded_messages(agent, loaded, count, cap);
     return true;
+}
+
+bool belya_agent_load_session_db(BelyaAgent *agent, sqlite3 *db, const char *session_id,
+                                 size_t max_user_turns) {
+    static const char *sql_live =
+        "SELECT idx, role, content, tool_call_id, tool_calls_json FROM session_messages "
+        "WHERE session_id = ? ORDER BY idx ASC;";
+    if (load_session_rows(agent, db, sql_live, session_id, max_user_turns)) return true;
+
+    /* Compaction moves turns here; a replay corpus has to see them. */
+    static const char *sql_archived =
+        "SELECT turn_idx, role, content, NULL, tool_calls_json FROM session_messages_archived "
+        "WHERE session_id = ? ORDER BY turn_idx ASC, id ASC;";
+    return load_session_rows(agent, db, sql_archived, session_id, max_user_turns);
+}
+
+bool belya_agent_load_session(BelyaAgent *agent, const char *session_id) {
+    if (!agent || !agent->db || !session_id) return false;
+    if (!belya_agent_load_session_db(agent, agent->db, session_id, 0)) return false;
+
+    if (!agent->prompt_dump_mode) {
+        char load_summary[256];
+        snprintf(load_summary, sizeof(load_summary), "Session '%s' restored (%zu messages)",
+                 session_id, agent->msg_count);
+        belya_agent_log_timeline(agent, "session_loaded", load_summary);
+    }
+    return true;
+}
+
+bool belya_agent_load_messages_json(BelyaAgent *agent, const char *path, size_t max_user_turns) {
+    if (!agent || !path) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > (64 * 1024 * 1024)) { fclose(f); return false; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return false; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[rd] = '\0';
+
+    JsonValue *root = json_parse(buf);
+    free(buf);
+    if (!root || root->type != JSON_ARRAY || root->u.array.count == 0) {
+        if (root) json_free(root);
+        return false;
+    }
+
+    size_t count = 0, cap = root->u.array.count + 1;
+    size_t user_seen = 0;
+    BelyaMessage *loaded = calloc(cap, sizeof(BelyaMessage));
+    if (!loaded) { json_free(root); return false; }
+
+    for (size_t i = 0; i < root->u.array.count; i++) {
+        JsonValue *row = root->u.array.items[i];
+        if (!row || row->type != JSON_OBJECT) continue;
+        const char *role = json_obj_get_str(row, "role");
+        if (max_user_turns > 0 && role && strcmp(role, "user") == 0) {
+            if (user_seen >= max_user_turns) break;
+            user_seen++;
+        }
+        const char *content = json_obj_get_str(row, "content");
+        const char *tool_call_id = json_obj_get_str(row, "tool_call_id");
+        JsonValue *tcs = json_obj_get(row, "tool_calls");
+        char *tcs_json = (tcs && tcs->type == JSON_ARRAY) ? json_serialize(tcs) : NULL;
+        if (message_from_row(&loaded[count], role, content, tool_call_id, tcs_json) != 1) {
+            free(tcs_json);
+            free_message_array(loaded, count + 1);
+            json_free(root);
+            return false;
+        }
+        free(tcs_json);
+        count++;
+        if (max_user_turns > 0 && role && strcmp(role, "user") == 0 &&
+            user_seen >= max_user_turns) break;
+    }
+    json_free(root);
+
+    if (count == 0) { free(loaded); return false; }
+    swap_in_loaded_messages(agent, loaded, count, cap);
+    return true;
+}
+
+int belya_agent_session_channel(sqlite3 *db, const char *session_id) {
+    if (!db || !session_id) return -1;
+    static const char *sqls[2] = {
+        "SELECT content FROM session_messages WHERE session_id = ? AND role = 'system' ORDER BY idx ASC LIMIT 1;",
+        "SELECT content FROM session_messages_archived WHERE session_id = ? AND role = 'system' ORDER BY turn_idx ASC, id ASC LIMIT 1;"
+    };
+    for (int s = 0; s < 2; s++) {
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(db, sqls[s], -1, &stmt, NULL) != SQLITE_OK) continue;
+        sqlite3_bind_text(stmt, 1, session_id, -1, SQLITE_STATIC);
+        int verdict = -1;
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *content = (const char *)sqlite3_column_text(stmt, 0);
+            verdict = (content && strstr(content, "Channel Contract (Telegram)") != NULL) ? 1 : 0;
+        }
+        sqlite3_finalize(stmt);
+        if (verdict >= 0) return verdict;
+    }
+    return -1;
 }
 
 char *belya_agent_list_sessions(BelyaAgent *agent) {
@@ -2940,139 +3076,39 @@ char *belya_agent_search_conversations(BelyaAgent *agent, const char *query) {
     return out.data;
 }
 
-ModelGatewayResponse belya_agent_step(BelyaAgent *agent) {
-    /* M2.1/R6(a): one decay step per turn so a stale bad streak fades. */
-    almaz_agent_recent_form_decay(agent);
-    // Auto-save: save before compaction drops messages, and on turn interval
-    if (agent->auto_save_interval > 0 && agent->db) {
-        bool should_save = false;
-        if (agent->msg_count > 1) {
-            if (agent->max_context_messages > 0 && agent->msg_count > agent->max_context_messages)
-                should_save = true;
-            size_t est_tokens = belya_agent_total_tokens(agent);
-            size_t budget = agent->max_context_tokens > 0 ? agent->max_context_tokens : 128000;
-            if (est_tokens > ((budget / 100) * 80) && agent->msg_count > 10)
-                should_save = true;
-        }
-        if (agent->turns_since_save >= agent->auto_save_interval)
-            should_save = true;
-        if (should_save) {
-            time_t now = time(NULL);
-            struct tm *tm = gmtime(&now);
-            char sid[96];
-            strftime(sid, sizeof(sid), "auto_%Y%m%d_%H%M%S", tm);
-            const char *title = NULL;
-            for (size_t i = 1; i < agent->msg_count; i++) {
-                if (agent->messages[i].role && strcmp(agent->messages[i].role, "user") == 0 &&
-                    agent->messages[i].content && strlen(agent->messages[i].content) > 0) {
-                    title = agent->messages[i].content;
-                    break;
+/* The tools array borrows each schema's `parameters` object from the agent.
+   Freeing it outright leaves agent->schemas[] pointing at freed memory, so the
+   next step rebuilds tools from a dangling pointer and agent_free() double-frees
+   it. Detach the borrowed subtree before releasing the wrapper. */
+void belya_agent_release_tools(JsonValue *tools) {
+    if (!tools) return;
+    if (tools->type == JSON_ARRAY) {
+        for (size_t i = 0; i < tools->u.array.count; i++) {
+            JsonValue *t = tools->u.array.items[i];
+            if (!t || t->type != JSON_OBJECT) continue;
+            JsonValue *fn = json_obj_get(t, "function");
+            if (!fn || fn->type != JSON_OBJECT) continue;
+            for (size_t k = 0; k < fn->u.object.count; k++) {
+                if (fn->u.object.members[k].key &&
+                    strcmp(fn->u.object.members[k].key, "parameters") == 0) {
+                    fn->u.object.members[k].value = NULL;
                 }
             }
-            char short_title[128];
-            if (title) {
-                size_t tlen = strlen(title);
-                if (tlen > 100) { memcpy(short_title, title, 97); short_title[97] = '.'; short_title[98] = '.'; short_title[99] = '.'; short_title[100] = '\0'; }
-                else { snprintf(short_title, sizeof(short_title), "%s", title); }
-            } else {
-                snprintf(short_title, sizeof(short_title), "Auto-save turn %zu", agent->turn_count);
-            }
-            if (belya_agent_save_session(agent, sid, short_title)) {
-                char auto_msg[96];
-                snprintf(auto_msg, sizeof(auto_msg), "Session auto-saved (turn %zu)", agent->turn_count);
-                belya_agent_log_timeline(agent, "auto_save", auto_msg);
-                sqlite3_wal_checkpoint_v2(agent->db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
-            }
-            agent->turns_since_save = 0;
         }
     }
-    // Check if context window auto-pruning or token budget compaction is needed
-    if (agent->msg_count > 1) {
-        bool needs_compaction = false;
-        size_t keep = 10;  // default
-        const char *reason = NULL;
+    json_free(tools);
+}
 
-        if (agent->max_context_messages > 0 && agent->msg_count > agent->max_context_messages) {
-            keep = agent->max_context_messages > 20 ? 20 : agent->max_context_messages / 2;
-            needs_compaction = true;
-            reason = "message count limit";
-        }
-        size_t est_tokens = belya_agent_total_tokens(agent);
-        size_t budget = agent->max_context_tokens > 0 ? agent->max_context_tokens : 128000;
-        size_t token_threshold = (budget >= 128000) ? 96000 : ((budget / 100) * agent->compaction_percent);
-        if (est_tokens >= token_threshold && agent->msg_count > (agent->compaction_keep > 0 ? agent->compaction_keep : 15)) {
-            keep = agent->compaction_keep > 0 ? agent->compaction_keep : 15;
-            needs_compaction = true;
-            reason = "token budget threshold (96k SOTA guard)";
-        } else if (agent->turn_count >= 100 && agent->msg_count > 20) {
-            keep = 15;
-            needs_compaction = true;
-            reason = "turn limit attractor guard (100 turns)";
-        }
-
-        if (needs_compaction && agent->db) {
-            // Before dropping messages, save their content as a memory entry
-            size_t drop_count = agent->msg_count - 1 - keep;
-            if (drop_count > 0) {
-                DynString dropped = dyn_str_new();
-                dyn_str_append(&dropped, "### Archived Conversation (pre-compaction)\n\n");
-                // Skip system message (index 0), save user+assistant messages being dropped
-                for (size_t i = 1; i < agent->msg_count - keep; i++) {
-                    const char *role = agent->messages[i].role ? agent->messages[i].role : "unknown";
-                    const char *content = agent->messages[i].content ? agent->messages[i].content : "";
-                    dyn_str_appendf(&dropped, "**%s**:\n%s\n\n", role, content);
-
-                    // Also include tool calls if present
-                    if (agent->messages[i].tool_calls && agent->messages[i].tool_call_count > 0) {
-                        for (size_t k = 0; k < agent->messages[i].tool_call_count; k++) {
-                            dyn_str_appendf(&dropped, "  - Tool: %s(%s)\n",
-                                agent->messages[i].tool_calls[k].name ? agent->messages[i].tool_calls[k].name : "",
-                                agent->messages[i].tool_calls[k].arguments_json ? agent->messages[i].tool_calls[k].arguments_json : "");
-                        }
-                    }
-
-                    if (dropped.len > 50000) {
-                        dyn_str_append(&dropped, "... [truncated at 50KB]\n");
-                        break;
-                    }
-                }
-
-                // Extract a topic from the first user message being dropped
-                char topic[128];
-                const char *first_user = NULL;
-                for (size_t i = 1; i < agent->msg_count - keep; i++) {
-                    if (agent->messages[i].role && strcmp(agent->messages[i].role, "user") == 0 &&
-                        agent->messages[i].content && strlen(agent->messages[i].content) > 10) {
-                        first_user = agent->messages[i].content;
-                        break;
-                    }
-                }
-                if (first_user) {
-                    size_t tlen = strlen(first_user);
-                    if (tlen > 80) { memcpy(topic, first_user, 77); topic[77] = '.'; topic[78] = '.'; topic[79] = '.'; topic[80] = '\0'; }
-                    else { snprintf(topic, sizeof(topic), "%s", first_user); }
-                } else {
-                    snprintf(topic, sizeof(topic), "Compacted conversation (turn %zu)", agent->turn_count);
-                }
-
-                belya_agent_persist_memory(agent, topic, dropped.data);
-                dyn_str_free(&dropped);
-                belya_agent_log_timeline(agent, "memory_before_compaction", topic);
-            }
-
-            if (agent->pre_compact_hook) {
-                agent->pre_compact_hook(agent->pre_compact_userdata);
-            }
-            // Now perform 5-tier compaction with root intent pinning & lossless archival
-            belya_agent_compact_5tier(agent, COMPACT_TIER_3_MIDDLE_OUT, keep);
-
-            // Log the compaction
-            char comp_msg[128];
-            snprintf(comp_msg, sizeof(comp_msg),
-                "Compacted context to %zu messages (%s)", keep, reason ? reason : "unknown");
-            belya_agent_log_timeline(agent, "auto_compaction", comp_msg);
-        }
-    }
+/* Assemble the two halves of one model request: messages (system prefix,
+   history, ephemeral skill/telemetry injections) and the tool schema array.
+   belya_agent_step() and `almaz --dump-prompt` both call this, so the dump is
+   the real request by construction. Caller owns both arrays.
+   In dump mode the self-telemetry line carries frozen PID/RSS values so two
+   builds can be diffed without process noise. */
+void belya_agent_build_request(BelyaAgent *agent, JsonValue **out_messages, JsonValue **out_tools) {
+    if (out_messages) *out_messages = NULL;
+    if (out_tools) *out_tools = NULL;
+    if (!agent) return;
 
     // Zone 3: Match active procedural skill on recent user prompt
     const char *last_user_prompt = NULL;
@@ -3248,8 +3284,10 @@ ModelGatewayResponse belya_agent_step(BelyaAgent *agent) {
         double success_rate = almaz_success_rate(agent) * 100.0;   /* R4: unified */
 
         dyn_str_append(&telem_ds, "=== Almaz Internal Self-Telemetry & Proprioception ===\n");
+        int telem_pid = agent->prompt_dump_mode ? 0 : (int)getpid();
+        double telem_rss = agent->prompt_dump_mode ? 0.0 : belya_get_current_rss_mb();
         dyn_str_appendf(&telem_ds, "PID: %d | Host: %s | Active RSS: %.2f MB | Turn: %zu (Lifetime: %zu) | Context: ~%zu / %zu tokens (%.1f%%) | Registered Tools: %zu\n",
-            (int)getpid(),
+            telem_pid,
 #if defined(__APPLE__)
             "macOS (Darwin)",
 #elif defined(__linux__)
@@ -3257,7 +3295,7 @@ ModelGatewayResponse belya_agent_step(BelyaAgent *agent) {
 #else
             "POSIX",
 #endif
-            belya_get_current_rss_mb(),
+            telem_rss,
             agent->turn_count,
             agent->lifetime_turns,
             est_tok,
@@ -3332,6 +3370,148 @@ ModelGatewayResponse belya_agent_step(BelyaAgent *agent) {
         json_arr_add(tools_arr, t);
     }
 
+    if (out_messages) *out_messages = messages_arr;
+    if (out_tools) *out_tools = tools_arr;
+}
+
+ModelGatewayResponse belya_agent_step(BelyaAgent *agent) {
+    /* M2.1/R6(a): one decay step per turn so a stale bad streak fades. */
+    almaz_agent_recent_form_decay(agent);
+    // Auto-save: save before compaction drops messages, and on turn interval
+    if (agent->auto_save_interval > 0 && agent->db) {
+        bool should_save = false;
+        if (agent->msg_count > 1) {
+            if (agent->max_context_messages > 0 && agent->msg_count > agent->max_context_messages)
+                should_save = true;
+            size_t est_tokens = belya_agent_total_tokens(agent);
+            size_t budget = agent->max_context_tokens > 0 ? agent->max_context_tokens : 128000;
+            if (est_tokens > ((budget / 100) * 80) && agent->msg_count > 10)
+                should_save = true;
+        }
+        if (agent->turns_since_save >= agent->auto_save_interval)
+            should_save = true;
+        if (should_save) {
+            time_t now = time(NULL);
+            struct tm *tm = gmtime(&now);
+            char sid[96];
+            strftime(sid, sizeof(sid), "auto_%Y%m%d_%H%M%S", tm);
+            const char *title = NULL;
+            for (size_t i = 1; i < agent->msg_count; i++) {
+                if (agent->messages[i].role && strcmp(agent->messages[i].role, "user") == 0 &&
+                    agent->messages[i].content && strlen(agent->messages[i].content) > 0) {
+                    title = agent->messages[i].content;
+                    break;
+                }
+            }
+            char short_title[128];
+            if (title) {
+                size_t tlen = strlen(title);
+                if (tlen > 100) { memcpy(short_title, title, 97); short_title[97] = '.'; short_title[98] = '.'; short_title[99] = '.'; short_title[100] = '\0'; }
+                else { snprintf(short_title, sizeof(short_title), "%s", title); }
+            } else {
+                snprintf(short_title, sizeof(short_title), "Auto-save turn %zu", agent->turn_count);
+            }
+            if (belya_agent_save_session(agent, sid, short_title)) {
+                char auto_msg[96];
+                snprintf(auto_msg, sizeof(auto_msg), "Session auto-saved (turn %zu)", agent->turn_count);
+                belya_agent_log_timeline(agent, "auto_save", auto_msg);
+                sqlite3_wal_checkpoint_v2(agent->db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+            }
+            agent->turns_since_save = 0;
+        }
+    }
+    // Check if context window auto-pruning or token budget compaction is needed
+    if (agent->msg_count > 1) {
+        bool needs_compaction = false;
+        size_t keep = 10;  // default
+        const char *reason = NULL;
+
+        if (agent->max_context_messages > 0 && agent->msg_count > agent->max_context_messages) {
+            keep = agent->max_context_messages > 20 ? 20 : agent->max_context_messages / 2;
+            needs_compaction = true;
+            reason = "message count limit";
+        }
+        size_t est_tokens = belya_agent_total_tokens(agent);
+        size_t budget = agent->max_context_tokens > 0 ? agent->max_context_tokens : 128000;
+        size_t token_threshold = (budget >= 128000) ? 96000 : ((budget / 100) * agent->compaction_percent);
+        if (est_tokens >= token_threshold && agent->msg_count > (agent->compaction_keep > 0 ? agent->compaction_keep : 15)) {
+            keep = agent->compaction_keep > 0 ? agent->compaction_keep : 15;
+            needs_compaction = true;
+            reason = "token budget threshold (96k SOTA guard)";
+        } else if (agent->turn_count >= 100 && agent->msg_count > 20) {
+            keep = 15;
+            needs_compaction = true;
+            reason = "turn limit attractor guard (100 turns)";
+        }
+
+        if (needs_compaction && agent->db) {
+            // Before dropping messages, save their content as a memory entry
+            size_t drop_count = agent->msg_count - 1 - keep;
+            if (drop_count > 0) {
+                DynString dropped = dyn_str_new();
+                dyn_str_append(&dropped, "### Archived Conversation (pre-compaction)\n\n");
+                // Skip system message (index 0), save user+assistant messages being dropped
+                for (size_t i = 1; i < agent->msg_count - keep; i++) {
+                    const char *role = agent->messages[i].role ? agent->messages[i].role : "unknown";
+                    const char *content = agent->messages[i].content ? agent->messages[i].content : "";
+                    dyn_str_appendf(&dropped, "**%s**:\n%s\n\n", role, content);
+
+                    // Also include tool calls if present
+                    if (agent->messages[i].tool_calls && agent->messages[i].tool_call_count > 0) {
+                        for (size_t k = 0; k < agent->messages[i].tool_call_count; k++) {
+                            dyn_str_appendf(&dropped, "  - Tool: %s(%s)\n",
+                                agent->messages[i].tool_calls[k].name ? agent->messages[i].tool_calls[k].name : "",
+                                agent->messages[i].tool_calls[k].arguments_json ? agent->messages[i].tool_calls[k].arguments_json : "");
+                        }
+                    }
+
+                    if (dropped.len > 50000) {
+                        dyn_str_append(&dropped, "... [truncated at 50KB]\n");
+                        break;
+                    }
+                }
+
+                // Extract a topic from the first user message being dropped
+                char topic[128];
+                const char *first_user = NULL;
+                for (size_t i = 1; i < agent->msg_count - keep; i++) {
+                    if (agent->messages[i].role && strcmp(agent->messages[i].role, "user") == 0 &&
+                        agent->messages[i].content && strlen(agent->messages[i].content) > 10) {
+                        first_user = agent->messages[i].content;
+                        break;
+                    }
+                }
+                if (first_user) {
+                    size_t tlen = strlen(first_user);
+                    if (tlen > 80) { memcpy(topic, first_user, 77); topic[77] = '.'; topic[78] = '.'; topic[79] = '.'; topic[80] = '\0'; }
+                    else { snprintf(topic, sizeof(topic), "%s", first_user); }
+                } else {
+                    snprintf(topic, sizeof(topic), "Compacted conversation (turn %zu)", agent->turn_count);
+                }
+
+                belya_agent_persist_memory(agent, topic, dropped.data);
+                dyn_str_free(&dropped);
+                belya_agent_log_timeline(agent, "memory_before_compaction", topic);
+            }
+
+            if (agent->pre_compact_hook) {
+                agent->pre_compact_hook(agent->pre_compact_userdata);
+            }
+            // Now perform 5-tier compaction with root intent pinning & lossless archival
+            belya_agent_compact_5tier(agent, COMPACT_TIER_3_MIDDLE_OUT, keep);
+
+            // Log the compaction
+            char comp_msg[128];
+            snprintf(comp_msg, sizeof(comp_msg),
+                "Compacted context to %zu messages (%s)", keep, reason ? reason : "unknown");
+            belya_agent_log_timeline(agent, "auto_compaction", comp_msg);
+        }
+    }
+
+    JsonValue *messages_arr = NULL;
+    JsonValue *tools_arr = NULL;
+    belya_agent_build_request(agent, &messages_arr, &tools_arr);
+
     ModelGatewayResponse resp;
     memset(&resp, 0, sizeof(ModelGatewayResponse));
     if (agent->gateway && agent->gateway->chat_complete) {
@@ -3377,19 +3557,8 @@ ModelGatewayResponse belya_agent_step(BelyaAgent *agent) {
         }
     }
 
-    // Detach shared references before freeing arrays
-    for (size_t i = 0; i < tools_arr->u.array.count; i++) {
-        JsonValue *t = tools_arr->u.array.items[i];
-        JsonValue *fn = json_obj_get(t, "function");
-        if (fn) {
-            for (size_t m = 0; m < fn->u.object.count; m++) {
-                if (fn->u.object.members[m].key && strcmp(fn->u.object.members[m].key, "parameters") == 0) {
-                    fn->u.object.members[m].value = NULL;
-                }
-            }
-        }
-    }
-    json_free(tools_arr);
+    // Detach the borrowed schema subtrees before freeing the wrapper
+    belya_agent_release_tools(tools_arr);
     json_free(messages_arr);
 
     // Append Assistant response to history

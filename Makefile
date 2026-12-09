@@ -49,6 +49,11 @@ $(WATCHDOG_TARGET): watchdog.c
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# Phase 5a parity: --dump-prompt must reproduce a recorded turn without a model
+# call, without touching the session DB, and deterministically across runs.
+test-dumpprompt: $(TARGET)
+	BELYA_BIN=$$(pwd)/$(TARGET) python3 tests/test_dump_prompt.py
+
 test: $(TEST_TARGET) $(MCP_HTTP_TEST_TARGET)
 	./$(TEST_TARGET)
 	./$(MCP_HTTP_TEST_TARGET)

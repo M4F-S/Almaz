@@ -48,6 +48,7 @@ typedef struct BelyaAgent {
     float recent_form;          /* M2.1/R6(a): measured EWMA of real outcomes, 1.0 = in form */
     size_t recent_form_samples; /* Observations folded into recent_form */
     char db_path[256];
+    bool prompt_dump_mode;      /* --dump-prompt: freeze volatile prompt fields */
     void (*pre_compact_hook)(void *userdata);
     void *pre_compact_userdata;
     void *user_data;
@@ -126,6 +127,15 @@ void belya_agent_set_auto_save_interval(BelyaAgent *agent, size_t interval);
 // Session Management
 bool belya_agent_save_session(BelyaAgent *agent, const char *session_id, const char *title);
 bool belya_agent_load_session(BelyaAgent *agent, const char *session_id);
+/* Load a recorded session from an explicit (read-only) connection. Falls back to
+   session_messages_archived. max_user_turns > 0 truncates after that user turn. */
+bool belya_agent_load_session_db(BelyaAgent *agent, sqlite3 *db, const char *session_id,
+                                 size_t max_user_turns);
+bool belya_agent_load_messages_json(BelyaAgent *agent, const char *path, size_t max_user_turns);
+void belya_agent_build_request(BelyaAgent *agent, JsonValue **out_messages, JsonValue **out_tools);
+void belya_agent_release_tools(JsonValue *tools);
+/* 1 = the recorded session used the Telegram channel contract, 0 = CLI, -1 = unknown */
+int belya_agent_session_channel(sqlite3 *db, const char *session_id);
 char *belya_agent_list_sessions(BelyaAgent *agent);
 
 // Skill Auto-Distillation & Trajectory Reflection

@@ -290,6 +290,47 @@ static int goal_status_count(BelyaAgent *agent, const char *status) {
     return n;
 }
 
+/* Render the request JSON for one recorded turn. Read-only: no model call, no
+   network, no DB write (the agent's own store is in-memory). Exit 0 on success,
+   2 when the session/turn cannot be found, 1 when serialisation fails. */
+static int belya_run_dump_prompt(ModelGateway *gateway, BelyaAgent *agent, sqlite3 *db,
+                                 const char *src, bool is_json_file, size_t turn) {
+    if (!gateway || !agent) return 1;
+    agent->prompt_dump_mode = true;
+
+    bool loaded = is_json_file ? belya_agent_load_messages_json(agent, src, turn)
+                               : belya_agent_load_session_db(agent, db, src, turn);
+    if (!loaded) {
+        fprintf(stderr, "dump-prompt: no messages found for '%s'%s\n", src,
+                turn ? " at that turn" : "");
+        return 2;
+    }
+
+    size_t assistant_rows = 0;
+    for (size_t i = 0; i < agent->msg_count; i++) {
+        if (agent->messages[i].role && strcmp(agent->messages[i].role, "assistant") == 0)
+            assistant_rows++;
+    }
+    agent->turn_count = assistant_rows;
+
+    JsonValue *msgs = NULL;
+    JsonValue *tools = NULL;
+    belya_agent_build_request(agent, &msgs, &tools);
+    char *body = model_gateway_build_request_json(gateway, msgs, tools,
+                                                  gateway->model, gateway->endpoint);
+    int rc = 1;
+    if (body) {
+        fputs(body, stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+        free(body);
+        rc = 0;
+    }
+    if (msgs) json_free(msgs);
+    if (tools) belya_agent_release_tools(tools);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     atexit(cleanup_terminal);
     struct sigaction sa;
@@ -300,7 +341,12 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
 
-    load_env_file(".env");
+    /* --dump-prompt is read-only inspection: no credentials, no gateway probe. */
+    bool dump_requested = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--dump-prompt") == 0) dump_requested = true;
+    }
+    if (!dump_requested) load_env_file(".env");
 
     // Unbuffered stdout for systemd journal visibility
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -319,6 +365,10 @@ int main(int argc, char **argv) {
     bool stage_mode = false;
     const char *preset_name = NULL;
     bool probe_only = false;
+    const char *dump_prompt_src = NULL;   /* session id, or a .json turn file */
+    const char *dump_db_path = "almaz_memory.sqlite";
+    size_t dump_turn = 0;
+    sqlite3 *dump_db = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
@@ -344,6 +394,9 @@ int main(int argc, char **argv) {
             printf("  --export-skills            Export RFC 8615 skills discovery catalogue to .well-known/agent-skills/ and exit\n");
             printf("  --export-sharegpt <file>   Export trajectory in ShareGPT / Hermes format and exit\n");
             printf("  --export-dpo <file>        Export trajectory in Hermes DPO preference format and exit\n");
+            printf("  --dump-prompt <session|file.json>  Print the request JSON for a recorded turn and exit\n");
+            printf("  --dump-turn <n>            With --dump-prompt: keep history through the Nth user turn\n");
+            printf("  --dump-db <path>           Session DB for --dump-prompt (default almaz_memory.sqlite)\n");
             printf("  --version                  Print build provenance (git SHA + build date) and exit\n");
             printf("  --selfest                  Run startup self-test (DB integrity, tables, self_model) and exit\n");
             printf("  --cycle                    Run ONE autonomic cognition cycle (goal drain + self-model) and exit\n");
@@ -409,9 +462,34 @@ int main(int argc, char **argv) {
             /* P2: research is ingestion only — no model call, no tool use. */
             research_mode = true;
             no_probe = true;
+        } else if (strcmp(argv[i], "--dump-prompt") == 0 && i + 1 < argc) {
+            dump_prompt_src = argv[++i];
+        } else if (strcmp(argv[i], "--dump-turn") == 0 && i + 1 < argc) {
+            long t = atol(argv[++i]);
+            dump_turn = t > 0 ? (size_t)t : 0;
+        } else if (strcmp(argv[i], "--dump-db") == 0 && i + 1 < argc) {
+            dump_db_path = argv[++i];
         } else if (argv[i][0] != '-' && !headless_prompt) {
             headless_prompt = argv[i];
         }
+    }
+
+    int dump_saved_stdout = -1;
+    bool dump_is_json_file = false;
+    if (dump_prompt_src) {
+        no_probe = true;
+        const char *dot = strrchr(dump_prompt_src, '.');
+        dump_is_json_file = (dot && strcmp(dot, ".json") == 0);
+        if (!dump_is_json_file) {
+            if (sqlite3_open_v2(dump_db_path, &dump_db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+                fprintf(stderr, "dump-prompt: cannot open '%s' read-only\n", dump_db_path);
+                if (dump_db) { sqlite3_close(dump_db); dump_db = NULL; }
+                return 2;
+            }
+        }
+        fflush(stdout);
+        dump_saved_stdout = dup(STDOUT_FILENO);
+        if (dump_saved_stdout >= 0) dup2(STDERR_FILENO, STDOUT_FILENO);
     }
 
     if (preset_name) {
@@ -496,7 +574,10 @@ int main(int argc, char **argv) {
         "- search_files: Returns max 50 matches. Use file_glob or regex to narrow scope.\n"
         "- For large files (>200 lines), use read_file with offset and limit parameters.";
 
-    BelyaAgent *agent = belya_agent_init(gateway, "almaz_memory.sqlite", default_system_prompt);
+    /* Dump mode: the agent store stays in memory; the only DB read is the
+       session snapshot opened read-only above. */
+    BelyaAgent *agent = belya_agent_init(gateway, dump_prompt_src ? ":memory:" : "almaz_memory.sqlite",
+                                         default_system_prompt);
 
     // If resume flag is provided, restore session.
     // In telegram mode with no explicit resume flag, auto-resume active telegram session if present.
@@ -521,6 +602,22 @@ int main(int argc, char **argv) {
     if (stage_mode) {
         harness->stage_mode = true;
     }
+
+    if (dump_prompt_src) {
+        if (dump_saved_stdout >= 0) {
+            fflush(stdout);
+            dup2(dump_saved_stdout, STDOUT_FILENO);
+            close(dump_saved_stdout);
+            dump_saved_stdout = -1;
+        }
+        int rc = belya_run_dump_prompt(gateway, agent, dump_db, dump_prompt_src,
+                                       dump_is_json_file, dump_turn);
+        if (dump_db) sqlite3_close(dump_db);
+        belya_harness_free(harness);   /* also frees the agent it was handed */
+        model_gateway_free(gateway);
+        return rc;
+    }
+
     belya_harness_load_mcp_config(harness, "mcp_servers.json");
 
     if (digest_mode) {
