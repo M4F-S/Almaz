@@ -3702,6 +3702,42 @@ static void test_symbol_graph_navigation(void) {
     free(res);
     json_free(args);
 
+    // Regression: lookups must never serve a line number from an older
+    // revision of the tree. A stale generation used to be kept for ever
+    // ("belya_agent_step" reported line 2731 while the file had it at 3474).
+    FILE *rf = fopen("sym_refresh_probe.c", "w");
+    assert(rf != NULL);
+    fprintf(rf, "int sym_refresh_probe(void) {\n    return 1;\n}\n");
+    fclose(rf);
+
+    char *fresh = belya_harness_goto_definition(h, "sym_refresh_probe");
+    assert(fresh != NULL);
+    assert(strstr(fresh, "sym_refresh_probe.c:1-1") != NULL);
+    free(fresh);
+
+    rf = fopen("sym_refresh_probe.c", "w");
+    assert(rf != NULL);
+    fprintf(rf,
+        "/* padding */\n"
+        "/* padding */\n"
+        "/* padding */\n"
+        "\n"
+        "\n"
+        "\n"
+        "\n"
+        "\n"
+        "int sym_refresh_probe(void) {\n"
+        "    return 2;\n"
+        "}\n");
+    fclose(rf);
+
+    char *moved = belya_harness_goto_definition(h, "sym_refresh_probe");
+    assert(moved != NULL);
+    assert(strstr(moved, "sym_refresh_probe.c:9-9") != NULL);
+    assert(strstr(moved, "sym_refresh_probe.c:1-1") == NULL);
+    free(moved);
+    unlink("sym_refresh_probe.c");
+
     belya_harness_free(h);
     model_gateway_free(gw);
     unlink("test_symbols.sqlite");
@@ -4125,6 +4161,33 @@ static void test_phase4_plan_mode_and_worktrees(void) {
     char restored_cwd[4096];
     assert(getcwd(restored_cwd, sizeof(restored_cwd)) != NULL);
     assert(strcmp(restored_cwd, orig_cwd) == 0);
+
+    // 3b. Regression (P03): the file-tool jail must NOT narrow to whatever
+    // directory the agent happened to be in when it entered the worktree.
+    // Leaving used to re-derive the jail root from that directory, so every
+    // write elsewhere in the workspace was refused afterwards.
+    assert(system("mkdir -p .jail_narrow_probe") == 0);
+    assert(chdir(".jail_narrow_probe") == 0);
+    assert(getcwd(h->cwd, sizeof(h->cwd)) != NULL);
+
+    char *wt_narrow_enter = belya_harness_enter_worktree(h, "test_jail_root");
+    assert(wt_narrow_enter != NULL);
+    assert(strstr(wt_narrow_enter, "Entered isolated git worktree") != NULL);
+    free(wt_narrow_enter);
+    char *wt_narrow_leave = belya_harness_leave_worktree(h, false);
+    assert(wt_narrow_leave != NULL);
+    assert(strstr(wt_narrow_leave, "Left git worktree") != NULL);
+    free(wt_narrow_leave);
+
+    char jail_probe[8192];
+    snprintf(jail_probe, sizeof(jail_probe), "%s/jail_root_probe.txt", orig_cwd);
+    assert(is_path_jailed(jail_probe, NULL, true) == true);
+    assert(is_path_jailed("/etc/hostname", NULL, true) == false);
+
+    assert(chdir(orig_cwd) == 0);
+    assert(getcwd(h->cwd, sizeof(h->cwd)) != NULL);
+    int jail_rm = system("rm -rf .jail_narrow_probe");
+    (void)jail_rm;
 
     // 4. Test .almaz/skills/ Discovery
     int ret_p4 = system("mkdir -p .almaz/skills/test_p4_skill");
