@@ -45,6 +45,24 @@ static BelyaHarness *g_harness = NULL;
 const char *belya_tool_result_or_error(const char *obs) {
     return obs ? obs : "Error: tool returned no result.";
 }
+
+/* Screen a call before it executes. The registry ships every tool PERM_ALLOW,
+   so a static per-tool tier cannot tell `ls` from `rm -rf /`; the classifier
+   reads the call's own arguments.
+
+   This daemon is unattended (Telegram long-poll, cron), so an ASK tier has no
+   human to consult: permissive mode proceeds and records the decision, strict
+   mode refuses. DENY cannot be lifted by either mode. */
+PermTier belya_harness_permission_gate(BelyaHarness *h, const char *tool_name, const char *args_json) {
+    PermTier tier = permission_classify(tool_name, args_json);
+    if (tier != PERM_TIER_ASK) return tier;
+
+    if (h && h->permission_mode == BELYA_PERM_STRICT) return PERM_TIER_DENY;
+
+    fprintf(stderr, "[perm] auto-approved (permissive, no approver): tool=%s\n",
+            tool_name ? tool_name : "(unknown)");
+    return PERM_TIER_ALLOW;
+}
 const char *g_active_custom_script_path = NULL;
 
 BelyaHarness *belya_harness_get_active(void) {
@@ -4483,6 +4501,13 @@ static void harness_on_pre_compact_hook(void *ud) {
 BelyaHarness *belya_harness_init_bounded(BelyaAgent *agent, const char *tools_whitelist, const char *role_name) {
     BelyaHarness *h = calloc(1, sizeof(BelyaHarness));
     if (!h) return NULL;
+    /* Unattended by default: an ASK-tier call proceeds and is logged. Opting
+       into strict mode refuses it instead. */
+    h->permission_mode = BELYA_PERM_PERMISSIVE;
+    {
+        const char *pm = getenv("BELYA_PERMISSION_MODE");
+        if (pm && strcmp(pm, "strict") == 0) h->permission_mode = BELYA_PERM_STRICT;
+    }
     for (size_t i = 0; i < BELYA_MAX_BACKGROUND_TASKS; i++) {
         h->task_table.tasks[i].master_fd = -1;
         h->task_table.tasks[i].state = BELYA_TASK_STATE_UNUSED;
@@ -8123,8 +8148,10 @@ void belya_harness_execute_turn(BelyaHarness *h, const char *prompt) {
                     }
                 }
 
-                if (!matched || matched->security == PERM_DENY) {
-                    printf("\033[1;31m[Denied]: Tool execution blocked.\033[0m\n");
+                PermTier call_tier = belya_harness_permission_gate(h, tc->name, tc->arguments_json);
+                if (!matched || matched->security == PERM_DENY || call_tier == PERM_TIER_DENY) {
+                    printf("\033[1;31m[Denied]: %s blocked by policy (tier=%s).\033[0m\n",
+                           tc->name, permission_tier_name(call_tier));
                     belya_agent_add_tool_result(h->agent, tc->id, tc->name, "Error: Tool blocked by security policy.");
                     continue;
                 }
