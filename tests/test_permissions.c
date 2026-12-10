@@ -155,6 +155,17 @@ int main(void) {
     expect("bash", "{\"command\":\"shred /dev/sda\"}", PERM_TIER_DENY);
     expect("bash", "{\"command\":\"rm -rf ./build\"}", PERM_TIER_ASK);   /* relative: still asks */
 
+    /* The agent's own deploy/workspace tree must be cleanable: /opt/almaz is
+     * where Almaz lives, so a `cd` into it (or a delete inside it) is not
+     * "system territory". Everything else under /opt still denies. */
+    expect("bash", "{\"command\":\"cd /opt/almaz && rm -f /tmp/acc-snap.db\"}", PERM_TIER_ASK);
+    expect("bash", "{\"command\":\"rm -rf /opt/almaz/workspace/acceptance-1\"}", PERM_TIER_ASK);
+    expect("bash", "{\"command\":\"rm -f /opt/almaz/workspace/log.txt\"}", PERM_TIER_ASK);
+    expect("bash", "{\"command\":\"cd /opt/almaz && rm -rf /\"}", PERM_TIER_DENY);
+    expect("bash", "{\"command\":\"rm -rf /opt\"}", PERM_TIER_DENY);
+    expect("bash", "{\"command\":\"rm -rf /opt/almazbak\"}", PERM_TIER_DENY);
+    expect("bash", "{\"command\":\"rm -rf /opt/other\"}", PERM_TIER_DENY);
+
     /* run_test_cycle executes a free-form command too (sh -c). Screening keyed
      * on the tool name let a command through it with no checks at all. */
     expect("run_test_cycle", "{\"command\":\"rm -rf /\"}", PERM_TIER_DENY);
