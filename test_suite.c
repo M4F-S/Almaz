@@ -5370,6 +5370,65 @@ void test_memory_write_failure_is_reported(void) {
     printf("  -> Failed memory write is reported PASSED\n");
 }
 
+/* P14 (2026-12-10): --export-dpo wrote a 0-byte file and exited 1 because the
+   exporters scanned only the in-memory transcript of the freshly initialised
+   agent. They must read the stored session. */
+void test_export_from_database_transcript(void) {
+    printf("[Test] Exporters read the stored transcript, not only memory...\n");
+    const char *db = "test_exportdb.sqlite";
+    unlink(db);
+    ModelGateway *gw = model_gateway_init("http://localhost:11434/v1/chat/completions", "none", "hermes-3");
+    BelyaAgent *agent = belya_agent_init(gw, db, "Export DB Test");
+    assert(agent != NULL);
+    assert(agent->db != NULL);
+
+    assert(sqlite3_exec(agent->db,
+        "INSERT INTO session_messages (session_id, idx, role, content) VALUES "
+        "('sess_export',0,'user','Fix the exporter'),"
+        "('sess_export',1,'assistant','I will read the stored transcript.'),"
+        "('sess_export',2,'tool','Error: simulated tool failure'),"
+        "('sess_export',3,'assistant','Recovered and exported.');", 0, 0, 0) == SQLITE_OK);
+
+    const char *dpo = "test_export_dpo.jsonl";
+    unlink(dpo);
+    assert(belya_agent_export_dpo(agent, NULL, dpo) == true);
+    FILE *f = fopen(dpo, "rb");
+    assert(f != NULL);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    assert(sz > 0);
+    char dpo_buf[1024] = {0};
+    size_t got = fread(dpo_buf, 1, sizeof(dpo_buf) - 1, f);
+    dpo_buf[got] = '\0';
+    fclose(f);
+    assert(strstr(dpo_buf, "\"chosen\"") != NULL);
+    assert(strstr(dpo_buf, "\"rejected\"") != NULL);
+    unlink(dpo);
+
+    const char *sg = "test_export_sg.jsonl";
+    unlink(sg);
+    assert(belya_agent_export_sharegpt(agent, NULL, sg) == true);
+    f = fopen(sg, "rb");
+    assert(f != NULL);
+    fseek(f, 0, SEEK_END);
+    sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    assert(sz > 0);
+    char sg_buf[2048] = {0};
+    got = fread(sg_buf, 1, sizeof(sg_buf) - 1, f);
+    sg_buf[got] = '\0';
+    fclose(f);
+    assert(strstr(sg_buf, "\"conversations\"") != NULL);
+    assert(strstr(sg_buf, "Fix the exporter") != NULL);
+    unlink(sg);
+
+    belya_agent_free(agent);
+    model_gateway_free(gw);
+    unlink(db);
+    printf("  -> Exporters read the stored transcript PASSED\n");
+}
+
 static char *probe_tool_cb(BelyaAgent *agent, const JsonValue *args) {
     (void)agent;
     (void)args;
@@ -5424,6 +5483,7 @@ int main(void) {
     test_tool_result_fallback_is_error();
     test_harness_tool_ceiling();
     test_memory_write_failure_is_reported();
+    test_export_from_database_transcript();
     test_harness_tools_and_patches();
     test_telegram_adapter();
     test_preflight_compiler_watchdog();
