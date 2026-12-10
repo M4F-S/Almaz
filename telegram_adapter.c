@@ -956,7 +956,16 @@ void telegram_bot_run(TelegramBot *bot, BelyaHarness *harness) {
                                 }
                             }
 
-                            if (!matched || matched->security == PERM_DENY) {
+                            /* Call-level authorisation: judge the arguments, not
+                               just the registry tier. Every tool is registered
+                               PERM_ALLOW, so on this path the classifier is the
+                               only thing between the model and a root command. */
+                            PermTier call_tier = matched
+                                ? belya_harness_permission_gate(harness, tc->name, tc->arguments_json)
+                                : PERM_TIER_ALLOW;
+                            if (!matched || matched->security == PERM_DENY || call_tier == PERM_TIER_DENY) {
+                                fprintf(stderr, "[perm] denied tool=%s tier=%s\n",
+                                        tc->name, permission_tier_name(call_tier));
                                 belya_agent_add_tool_result(harness->agent, tc->id, tc->name, "Error: Tool blocked by security policy.");
                                 continue;
                             }

@@ -3,6 +3,7 @@
 
 #include "belya_agent.h"
 #include "belya_common.h"
+#include "permissions.h"
 #include "linenoise.h"
 #include "mcp_client.h"
 #include "terminal_tui.h"
@@ -128,6 +129,10 @@ struct BelyaHarness {
     size_t mcp_server_count;
     BelyaPermissionPromptFn permission_prompt_fn;
     void *permission_userdata;
+    /* PERMISSIVE (default) auto-approves an ASK-tier call and logs it, because
+       this daemon is unattended; STRICT refuses it instead. DENY is always
+       refused. BELYA_PERMISSION_MODE=strict opts in. */
+    BelyaPermissionMode permission_mode;
 
     // Metacognitive Circuit Breaker state
     char last_failed_tool[64];
@@ -197,6 +202,10 @@ void belya_harness_register_tool(BelyaHarness *h, const char *name, const char *
 /* NULL observations become an error string: a tool that returned nothing is a
    failure, never a silent no-op reported as success. */
 const char *belya_tool_result_or_error(const char *obs);
+/* Call-level authorisation: judges the arguments, not just the registry tier,
+   and resolves ASK for this unattended daemon (allow + log, or deny in strict
+   mode). Returns ALLOW, ASK or DENY; only DENY must block the call. */
+PermTier belya_harness_permission_gate(BelyaHarness *h, const char *tool_name, const char *args_json);
 bool belya_harness_define_custom_tool(BelyaHarness *h, const char *name, const char *desc, JsonValue *params, const char *script_body);
 void belya_harness_load_custom_tools(BelyaHarness *h);
 bool belya_harness_connect_mcp(BelyaHarness *h, const char *server_cmd);

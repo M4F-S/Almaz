@@ -12,7 +12,7 @@ PROVENANCE := -DALMAZ_BUILD_SHA=\"$(BUILD_SHA)\" -DALMAZ_BUILD_DATE=\"$(BUILD_DA
 CFLAGS = $(PROVENANCE) -Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2 $(OPT_SIZE) -ffunction-sections -fdata-sections -std=c99 -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700
 LIBS = $(DEAD_STRIP) -lcurl -lsqlite3 -lm -lpthread
 
-SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c research_inbox.c build_info.c main.c
+SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c research_inbox.c permissions.c build_info.c main.c
 OBJS = $(SRCS:.c=.o)
 BUILD_DIR = build
 TARGET = $(BUILD_DIR)/almaz
@@ -20,7 +20,7 @@ DEPLOY_BIN = almaz
 DEPLOY_SVC = almaz
 DEPLOY_RESTART = systemctl restart $(DEPLOY_SVC)
 
-TEST_SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c research_inbox.c build_info.c test_suite.c
+TEST_SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c research_inbox.c permissions.c build_info.c test_suite.c
 TEST_TARGET = almaz_test
 MCP_HTTP_TEST_TARGET = build/test_mcp_http
 
@@ -29,13 +29,18 @@ MCP_HTTP_TEST_TARGET = build/test_mcp_http
 LOOP_SRCS = $(filter-out test_suite.c,$(TEST_SRCS)) tests/test_agent_loop.c
 LOOP_TARGET = build/test_agent_loop
 
-HOLDOUT_SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c test_holdout.c
+# Tool-authorisation contract: the classifier's tier for each call shape, and
+# the gate's behaviour in permissive vs strict mode.
+PERMS_SRCS = $(filter-out test_suite.c,$(TEST_SRCS)) tests/test_permissions.c
+PERMS_TARGET = build/test_permissions
+
+HOLDOUT_SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c permissions.c test_holdout.c
 HOLDOUT_TARGET = almaz_holdout
 
-CRUCIBLE_SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c test_crucible_adversarial.c
+CRUCIBLE_SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c permissions.c test_crucible_adversarial.c
 CRUCIBLE_TARGET = almaz_crucible
 
-BENCHMARK_SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c benchmark_runner.c
+BENCHMARK_SRCS = timeline_anomaly.c budget_store.c linenoise.c minijson.c minifrontmatter.c mcp_client.c mcp_http.c jev_client.c model_adapter.c belya_agent.c belya_harness.c telegram_adapter.c belya_channel.c health_watcher.c terminal_tui.c lsp_client.c agent_mesh.c permissions.c benchmark_runner.c
 BENCHMARK_TARGET = almaz_benchmark
 
 WATCHDOG_TARGET = almaz-watchdog
@@ -84,8 +89,14 @@ test-loop: $(LOOP_TARGET)
 $(LOOP_TARGET): $(LOOP_SRCS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -I. -o $@ $(LOOP_SRCS) $(LIBS)
 
+test-perms: $(PERMS_TARGET)
+	./$(PERMS_TARGET)
+
+$(PERMS_TARGET): $(PERMS_SRCS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I. -o $@ $(PERMS_SRCS) $(LIBS)
+
 # One command for the release gate (CI runs the same set, in the same order).
-verify: test test-cron test-dumpprompt test-loop
+verify: test test-cron test-dumpprompt test-loop test-perms
 	@echo "verify: all targets passed"
 
 $(MCP_HTTP_TEST_TARGET): mcp_http_selftest.c mcp_http.c mcp_client.c minijson.c mcp_http.h mcp_client.h | $(BUILD_DIR)

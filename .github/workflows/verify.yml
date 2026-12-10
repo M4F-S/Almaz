@@ -38,6 +38,9 @@ jobs:
       - name: Agent loop (mocked model)
         run: make test-loop
 
+      - name: Tool authorisation contract
+        run: make test-perms
+
       - name: Holdout benchmark
         run: make holdout
 
