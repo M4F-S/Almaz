@@ -1744,7 +1744,12 @@ static char *tool_save_memory(BelyaAgent *agent, const JsonValue *args) {
     const char *topic = json_obj_get_str(args, "topic");
     const char *content = json_obj_get_str(args, "content");
     if (!topic || !content) return xstrdup("Error: Missing topic or content.");
-    belya_agent_persist_memory(agent, topic, content);
+    if (!belya_agent_persist_memory(agent, topic, content)) {
+        DynString err = dyn_str_new();
+        dyn_str_appendf(&err, "Error: memory write failed: %s",
+                        (agent && agent->db) ? sqlite3_errmsg(agent->db) : "database unavailable");
+        return err.data;
+    }
     return xstrdup("Knowledge successfully stored in persistent agent SQLite database.");
 }
 

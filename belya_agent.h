@@ -75,8 +75,11 @@ BelyaAgent *belya_agent_init(ModelGateway *gw, const char *db_path, const char *
 void belya_agent_register_schema(BelyaAgent *agent, const char *name, const char *desc, JsonValue *params);
 void belya_agent_add_message(BelyaAgent *agent, const char *role, const char *content);
 void belya_agent_add_tool_result(BelyaAgent *agent, const char *tool_call_id, const char *name, const char *result);
-void belya_agent_persist_memory(BelyaAgent *agent, const char *topic, const char *content);
-void belya_agent_persist_memory_scoped(BelyaAgent *agent, const char *topic, const char *content, const char *wing, const char *room);
+/* Both return false when the row was not written, so a tool can report the
+ * failure instead of claiming success (production incident: a constraint
+ * collision was swallowed and every memory write was silently lost). */
+bool belya_agent_persist_memory(BelyaAgent *agent, const char *topic, const char *content);
+bool belya_agent_persist_memory_scoped(BelyaAgent *agent, const char *topic, const char *content, const char *wing, const char *room);
 char *belya_agent_search_memory(BelyaAgent *agent, const char *query);
 
 // Late-2026 Phase 2: FadeMem Biological Memory & Semantics

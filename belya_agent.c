@@ -644,8 +644,8 @@ char *belya_agent_get_timeline(BelyaAgent *agent, int limit) {
     return ds.data;
 }
 
-void belya_agent_persist_memory_scoped(BelyaAgent *agent, const char *topic, const char *content, const char *wing, const char *room) {
-    if (!agent || !agent->db || !topic || !content) return;
+bool belya_agent_persist_memory_scoped(BelyaAgent *agent, const char *topic, const char *content, const char *wing, const char *room) {
+    if (!agent || !agent->db || !topic || !content) return false;
     const char *w = (wing && strlen(wing) > 0) ? wing : "default";
     const char *r = (room && strlen(room) > 0) ? room : "general";
 
@@ -660,6 +660,7 @@ void belya_agent_persist_memory_scoped(BelyaAgent *agent, const char *topic, con
         sqlite3_finalize(del_stmt);
     }
 
+    bool written = false;
     sqlite3_stmt *stmt;
     const char *sql = "INSERT INTO agent_memory (topic, content, wing, room, salience, access_count) VALUES (?, ?, ?, ?, 1.0, 0);";
     if (sqlite3_prepare_v2(agent->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
@@ -667,8 +668,14 @@ void belya_agent_persist_memory_scoped(BelyaAgent *agent, const char *topic, con
         sqlite3_bind_text(stmt, 2, content, -1, SQLITE_STATIC);
         sqlite3_bind_text(stmt, 3, w, -1, SQLITE_STATIC);
         sqlite3_bind_text(stmt, 4, r, -1, SQLITE_STATIC);
-        sqlite3_step(stmt);
+        int rc = sqlite3_step(stmt);
+        written = (rc == SQLITE_DONE);
         sqlite3_finalize(stmt);
+    }
+
+    if (!written) {
+        /* Do not log a persistence event for a row that does not exist. */
+        return false;
     }
 
     /* FTS sync is handled automatically by agent_memory_ai trigger with matching rowid */
@@ -676,10 +683,11 @@ void belya_agent_persist_memory_scoped(BelyaAgent *agent, const char *topic, con
     char log_summary[256];
     snprintf(log_summary, sizeof(log_summary), "[%s/%s] %s", w, r, topic);
     belya_agent_log_timeline(agent, "memory_persisted", log_summary);
+    return true;
 }
 
-void belya_agent_persist_memory(BelyaAgent *agent, const char *topic, const char *content) {
-    if (!topic || !content) return;
+bool belya_agent_persist_memory(BelyaAgent *agent, const char *topic, const char *content) {
+    if (!topic || !content) return false;
 
     char wing[64] = "default";
     char room[64] = "general";
@@ -700,7 +708,7 @@ void belya_agent_persist_memory(BelyaAgent *agent, const char *topic, const char
         }
     }
 
-    belya_agent_persist_memory_scoped(agent, actual_topic, content, wing, room);
+    return belya_agent_persist_memory_scoped(agent, actual_topic, content, wing, room);
 }
 
 static char *sanitize_fts5_query(const char *raw) {
@@ -1896,7 +1904,7 @@ bool belya_agent_save_skill(BelyaAgent *agent, const char *name, const char *tri
     DynString content = dyn_str_new();
     dyn_str_appendf(&content, "Description: %s\nInstructions:\n%s", description, instructions);
 
-    belya_agent_persist_memory_scoped(agent, name, content.data, "skills", trig);
+    bool persisted = belya_agent_persist_memory_scoped(agent, name, content.data, "skills", trig);
     dyn_str_free(&content);
 
     // File-first disk mirroring: persist to skills/<name>/SKILL.md (only for persistent databases)
@@ -1919,8 +1927,10 @@ bool belya_agent_save_skill(BelyaAgent *agent, const char *name, const char *tri
 
     char summary[256];
     snprintf(summary, sizeof(summary), "Skill saved: %s (Trigger: %s)", name, trig);
-    belya_agent_log_timeline(agent, "skill_saved", summary);
-    return true;
+    if (persisted) {
+        belya_agent_log_timeline(agent, "skill_saved", summary);
+    }
+    return persisted;
 }
 
 size_t belya_agent_load_disk_skills(BelyaAgent *agent, const char *skills_dir) {
