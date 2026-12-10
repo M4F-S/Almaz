@@ -3002,6 +3002,92 @@ bool belya_agent_export_trajectory(BelyaAgent *agent, const char *session_id, co
     return true;
 }
 
+typedef struct {
+    char *role;
+    char *content;
+} ExportMessage;
+
+static void export_messages_free(ExportMessage *msgs, size_t count) {
+    if (!msgs) return;
+    for (size_t i = 0; i < count; i++) {
+        free(msgs[i].role);
+        free(msgs[i].content);
+    }
+    free(msgs);
+}
+
+static bool export_messages_push(ExportMessage **msgs, size_t *count, size_t *cap, const char *role, const char *content) {
+    if (*count == *cap) {
+        size_t next = (*cap) ? (*cap) * 2 : 64;
+        ExportMessage *grown = realloc(*msgs, next * sizeof(*grown));
+        if (!grown) return false;
+        *msgs = grown;
+        *cap = next;
+    }
+    (*msgs)[*count].role = xstrdup(role ? role : "");
+    (*msgs)[*count].content = xstrdup(content ? content : "");
+    if (!(*msgs)[*count].role || !(*msgs)[*count].content) return false;
+    (*count)++;
+    return true;
+}
+
+/* Load the transcript to export: the named session, else the most recently
+ * written session in the database, else the in-memory transcript.
+ * Both CLI exporters used to read only agent->messages, which is empty for the
+ * freshly initialised agent that --export-dpo/--export-sharegpt create, so a
+ * real run produced an empty file (DPO: exit 1, 0 bytes; ShareGPT: an empty
+ * conversations array). */
+static ExportMessage *export_load_messages(BelyaAgent *agent, const char *session_id, size_t *out_count) {
+    *out_count = 0;
+    if (!agent) return NULL;
+
+    ExportMessage *msgs = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    char resolved[256] = {0};
+
+    if (agent->db) {
+        if (session_id && session_id[0] != '\0') {
+            snprintf(resolved, sizeof(resolved), "%s", session_id);
+        } else {
+            sqlite3_stmt *q = NULL;
+            if (sqlite3_prepare_v2(agent->db,
+                    "SELECT session_id FROM session_messages GROUP BY session_id ORDER BY MAX(id) DESC LIMIT 1;",
+                    -1, &q, NULL) == SQLITE_OK) {
+                if (sqlite3_step(q) == SQLITE_ROW) {
+                    const char *sid = (const char *)sqlite3_column_text(q, 0);
+                    if (sid) snprintf(resolved, sizeof(resolved), "%s", sid);
+                }
+                sqlite3_finalize(q);
+            }
+        }
+    }
+
+    if (resolved[0] != '\0' && agent->db) {
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(agent->db,
+                "SELECT role, content FROM session_messages WHERE session_id = ? ORDER BY idx ASC, id ASC;",
+                -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, resolved, -1, SQLITE_TRANSIENT);
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                const char *role = (const char *)sqlite3_column_text(stmt, 0);
+                const char *content = (const char *)sqlite3_column_text(stmt, 1);
+                if (!export_messages_push(&msgs, &count, &cap, role, content)) break;
+            }
+            sqlite3_finalize(stmt);
+        }
+    }
+
+    if (count == 0) {
+        for (size_t i = 0; i < agent->msg_count; i++) {
+            if (!export_messages_push(&msgs, &count, &cap, agent->messages[i].role, agent->messages[i].content)) break;
+        }
+    }
+
+    *out_count = count;
+    return msgs;
+}
+
 bool belya_agent_export_sharegpt(BelyaAgent *agent, const char *session_id, const char *out_path) {
     if (!agent) return false;
 
@@ -3013,47 +3099,29 @@ bool belya_agent_export_sharegpt(BelyaAgent *agent, const char *session_id, cons
         out_path = default_path;
     }
 
+    size_t msg_count = 0;
+    ExportMessage *msgs = export_load_messages(agent, session_id, &msg_count);
+
     FILE *f = fopen(out_path, "a");
-    if (!f) return false;
+    if (!f) {
+        export_messages_free(msgs, msg_count);
+        return false;
+    }
 
     JsonValue *root = json_create_object();
     JsonValue *convs_arr = json_create_array();
 
-    if (session_id && strlen(session_id) > 0 && agent->db) {
-        sqlite3_stmt *stmt;
-        const char *sql = "SELECT role, content FROM session_messages WHERE session_id = ? ORDER BY idx ASC;";
-        if (sqlite3_prepare_v2(agent->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
-            sqlite3_bind_text(stmt, 1, session_id, -1, SQLITE_STATIC);
-            while (sqlite3_step(stmt) == SQLITE_ROW) {
-                const char *role = (const char *)sqlite3_column_text(stmt, 0);
-                const char *content = (const char *)sqlite3_column_text(stmt, 1);
+    for (size_t i = 0; i < msg_count; i++) {
+        const char *from_role = "gpt";
+        if (!msgs[i].role || strcmp(msgs[i].role, "system") == 0) from_role = "system";
+        else if (strcmp(msgs[i].role, "user") == 0) from_role = "human";
+        else if (strcmp(msgs[i].role, "assistant") == 0) from_role = "gpt";
+        else if (strcmp(msgs[i].role, "tool") == 0) from_role = "tool";
 
-                const char *from_role = "gpt";
-                if (!role || strcmp(role, "system") == 0) from_role = "system";
-                else if (strcmp(role, "user") == 0) from_role = "human";
-                else if (strcmp(role, "assistant") == 0) from_role = "gpt";
-                else if (strcmp(role, "tool") == 0) from_role = "tool";
-
-                JsonValue *m = json_create_object();
-                json_obj_add(m, "from", json_create_string(from_role));
-                json_obj_add(m, "value", json_create_string(content ? content : ""));
-                json_arr_add(convs_arr, m);
-            }
-            sqlite3_finalize(stmt);
-        }
-    } else {
-        for (size_t i = 0; i < agent->msg_count; i++) {
-            const char *from_role = "gpt";
-            if (!agent->messages[i].role || strcmp(agent->messages[i].role, "system") == 0) from_role = "system";
-            else if (strcmp(agent->messages[i].role, "user") == 0) from_role = "human";
-            else if (strcmp(agent->messages[i].role, "assistant") == 0) from_role = "gpt";
-            else if (strcmp(agent->messages[i].role, "tool") == 0) from_role = "tool";
-
-            JsonValue *m = json_create_object();
-            json_obj_add(m, "from", json_create_string(from_role));
-            json_obj_add(m, "value", json_create_string(agent->messages[i].content ? agent->messages[i].content : ""));
-            json_arr_add(convs_arr, m);
-        }
+        JsonValue *m = json_create_object();
+        json_obj_add(m, "from", json_create_string(from_role));
+        json_obj_add(m, "value", json_create_string(msgs[i].content ? msgs[i].content : ""));
+        json_arr_add(convs_arr, m);
     }
 
     json_obj_add(root, "conversations", convs_arr);
@@ -3065,15 +3133,18 @@ bool belya_agent_export_sharegpt(BelyaAgent *agent, const char *session_id, cons
     json_free(root);
     fclose(f);
 
-    char summary[512];
-    snprintf(summary, sizeof(summary), "ShareGPT trajectory exported to %s", out_path);
-    belya_agent_log_timeline(agent, "sharegpt_exported", summary);
-    return true;
+    if (msg_count > 0) {
+        char summary[512];
+        snprintf(summary, sizeof(summary), "ShareGPT trajectory exported to %s", out_path);
+        belya_agent_log_timeline(agent, "sharegpt_exported", summary);
+    }
+    export_messages_free(msgs, msg_count);
+    /* An empty export is not a success: the file exists but carries nothing. */
+    return msg_count > 0;
 }
 
 bool belya_agent_export_dpo(BelyaAgent *agent, const char *session_id, const char *out_path) {
     if (!agent) return false;
-    (void)session_id;
 
     char default_path[256];
     if (!out_path || strlen(out_path) == 0) {
@@ -3083,33 +3154,39 @@ bool belya_agent_export_dpo(BelyaAgent *agent, const char *session_id, const cha
         out_path = default_path;
     }
 
+    size_t msg_count = 0;
+    ExportMessage *msgs = export_load_messages(agent, session_id, &msg_count);
+
     FILE *f = fopen(out_path, "a");
-    if (!f) return false;
+    if (!f) {
+        export_messages_free(msgs, msg_count);
+        return false;
+    }
 
     int emitted_pairs = 0;
 
-    // Scan agent messages to extract preference triples (prompt, chosen, rejected)
-    for (size_t i = 0; i < agent->msg_count; i++) {
-        if (!agent->messages[i].role || strcmp(agent->messages[i].role, "user") != 0) continue;
-        const char *prompt_text = agent->messages[i].content ? agent->messages[i].content : "";
+    // Scan the transcript for preference triples (prompt, chosen, rejected)
+    for (size_t i = 0; i < msg_count; i++) {
+        if (!msgs[i].role || strcmp(msgs[i].role, "user") != 0) continue;
+        const char *prompt_text = msgs[i].content ? msgs[i].content : "";
 
         const char *chosen_text = NULL;
         const char *rejected_text = NULL;
 
         // Inspect subsequent assistant and tool responses for failure-recovery or final solution
-        for (size_t j = i + 1; j < agent->msg_count; j++) {
-            if (agent->messages[j].role && strcmp(agent->messages[j].role, "user") == 0) break;
+        for (size_t j = i + 1; j < msg_count; j++) {
+            if (msgs[j].role && strcmp(msgs[j].role, "user") == 0) break;
 
-            if (agent->messages[j].role && strcmp(agent->messages[j].role, "tool") == 0) {
-                const char *tc = agent->messages[j].content;
+            if (msgs[j].role && strcmp(msgs[j].role, "tool") == 0) {
+                const char *tc = msgs[j].content;
                 if (tc && (strstr(tc, "Error:") || strstr(tc, "FAILED") || strstr(tc, "denied"))) {
                     // Preceding assistant turn produced a rejected attempt
-                    if (j > 0 && agent->messages[j - 1].role && strcmp(agent->messages[j - 1].role, "assistant") == 0) {
-                        rejected_text = agent->messages[j - 1].content;
+                    if (j > 0 && msgs[j - 1].role && strcmp(msgs[j - 1].role, "assistant") == 0) {
+                        rejected_text = msgs[j - 1].content;
                     }
                 }
-            } else if (agent->messages[j].role && strcmp(agent->messages[j].role, "assistant") == 0) {
-                chosen_text = agent->messages[j].content;
+            } else if (msgs[j].role && strcmp(msgs[j].role, "assistant") == 0) {
+                chosen_text = msgs[j].content;
             }
         }
 
@@ -3134,9 +3211,12 @@ bool belya_agent_export_dpo(BelyaAgent *agent, const char *session_id, const cha
 
     fclose(f);
 
-    char summary[512];
-    snprintf(summary, sizeof(summary), "DPO dataset (%d pairs) exported to %s", emitted_pairs, out_path);
-    belya_agent_log_timeline(agent, "dpo_exported", summary);
+    if (emitted_pairs > 0) {
+        char summary[512];
+        snprintf(summary, sizeof(summary), "DPO dataset (%d pairs) exported to %s", emitted_pairs, out_path);
+        belya_agent_log_timeline(agent, "dpo_exported", summary);
+    }
+    export_messages_free(msgs, msg_count);
     /* A zero-pair export used to return true and leave a 0-byte file. */
     return emitted_pairs > 0;
 }
