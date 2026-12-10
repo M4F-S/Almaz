@@ -5329,6 +5329,47 @@ void test_tool_result_fallback_is_error(void) {
     printf("  -> Null tool observation is an error PASSED\n");
 }
 
+/* Production incident (P06/P07, 2026-12-10): a constraint collision on the
+   agent_memory insert was swallowed and the tool still reported
+   "Knowledge successfully stored", so every memory write was lost silently. */
+void test_memory_write_failure_is_reported(void) {
+    printf("[Test] Failed memory write is reported, not claimed as stored...\n");
+    const char *db = "test_memfail.sqlite";
+    unlink(db);
+    ModelGateway *gw = model_gateway_init("http://localhost:11434/v1/chat/completions", "none", "hermes-3");
+    BelyaAgent *agent = belya_agent_init(gw, db, "MemFail Test");
+    assert(agent != NULL);
+    assert(agent->db != NULL);
+    BelyaHarness *h = belya_harness_init(agent);
+
+    // Happy path still succeeds.
+    assert(belya_agent_persist_memory(agent, "memfail_ok", "TOKEN_ok") == true);
+
+    // Any insert-time constraint must surface as a failure.
+    assert(sqlite3_exec(agent->db,
+        "CREATE TRIGGER memfail_block BEFORE INSERT ON agent_memory "
+        "BEGIN SELECT RAISE(ABORT, 'simulated constraint failure'); END;", 0, 0, 0) == SQLITE_OK);
+    assert(belya_agent_persist_memory(agent, "memfail_blocked", "TOKEN_blocked") == false);
+    assert(belya_agent_save_skill(agent, "memfail_skill", "memfailtrigger", "desc", "Step 1") == false);
+
+    BelyaToolCallback cb = get_tool_cb(h, "save_memory");
+    assert(cb != NULL);
+    JsonValue *args = json_create_object();
+    json_obj_add(args, "topic", json_create_string("memfail_tool"));
+    json_obj_add(args, "content", json_create_string("TOKEN_tool"));
+    char *res = cb(agent, args);
+    json_free(args);
+    assert(res != NULL);
+    assert(strstr(res, "Error: memory write failed") != NULL);
+    assert(strstr(res, "successfully stored") == NULL);
+    free(res);
+
+    belya_harness_free(h); /* frees the agent it was built around */
+    model_gateway_free(gw);
+    unlink(db);
+    printf("  -> Failed memory write is reported PASSED\n");
+}
+
 static char *probe_tool_cb(BelyaAgent *agent, const JsonValue *args) {
     (void)agent;
     (void)args;
@@ -5382,6 +5423,7 @@ int main(void) {
     test_self_tooling_define_tool();
     test_tool_result_fallback_is_error();
     test_harness_tool_ceiling();
+    test_memory_write_failure_is_reported();
     test_harness_tools_and_patches();
     test_telegram_adapter();
     test_preflight_compiler_watchdog();
