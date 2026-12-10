@@ -198,7 +198,24 @@ static const char *tok_basename(const char *tok) {
     return slash ? slash + 1 : tok;
 }
 
+/* The agent's own workspace is not system territory. Almaz deploys to
+   /opt/almaz and works in /opt/almaz/workspace, so without this a harmless
+   `cd /opt/almaz && rm -f /tmp/x` reads as "destructive binary plus a root
+   operand" and is refused. Only this prefix is exempt: /opt itself, /opt/other
+   and every other system root still trigger DENY. */
+static bool is_own_workspace(const char *tok) {
+    static const char *const k_own_roots[] = { "/opt/almaz", NULL };
+    for (int i = 0; k_own_roots[i]; i++) {
+        size_t n = strlen(k_own_roots[i]);
+        if (strncmp(tok, k_own_roots[i], n) == 0 && (tok[n] == '/' || tok[n] == '\0'))
+            return true;
+    }
+    return false;
+}
+
 static bool is_rootish_operand(const char *tok) {
+    if (is_own_workspace(tok)) return false;
+
     static const char *const k_roots[] = {
         "/", "/*", "~", "~/", "$HOME", "${HOME}", "/etc", "/usr", "/bin", "/sbin",
         "/var", "/opt", "/boot", "/home", "/root", "/lib", "/lib64", "/dev", NULL
