@@ -1,0 +1,21 @@
+MCP is OFF by default for Almaz (operator decision, 2026-12-11).
+
+Why: npx cold-start took ~32s against the 15s per-server boot budget, so a cold
+boot silently lost all three servers (48 tools instead of 101). When they did
+connect, 48 MCP tools filled half the 96-slot registry (BELYA_HARNESS_MAX_TOOLS,
+belya_common.h:66), pushed five github tools out with no log line
+(belya_harness.c:5619 has no else), and left define_tool with no room — which is
+exactly how acceptance phase P11 failed.
+
+Every tool schema is also serialised into every request, so 101 tools roughly
+doubles the per-call tool payload against 48. For a slim C agent that trade is not
+worth paying by default.
+
+To turn MCP back ON on this host:
+    cp /opt/almaz/mcp_servers.json.enabled /opt/almaz/mcp_servers.json
+    systemctl restart almaz
+
+The three server definitions are preserved in mcp_servers.json.enabled beside the
+binary (mode 600; it carries the GitHub token). BEFORE enabling, either raise
+BELYA_HARNESS_MAX_TOOLS to at least 128 and redeploy, or accept that ~101
+requested tools will be truncated to 96 — silently, today.
