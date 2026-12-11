@@ -5429,6 +5429,28 @@ void test_export_from_database_transcript(void) {
     printf("  -> Exporters read the stored transcript PASSED\n");
 }
 
+/* P13 (2026-12-11): agent_mesh_consult returned only the payload, so a peer's
+   answer arrived with no attribution and the phase failed on a missing "src". */
+void test_mesh_reply_attributes_the_answerer(void) {
+    printf("[Test] Mesh replies name the answering agent...\n");
+
+    char *w = belya_mesh_wrap_reply("belya", "ping", "\"pong\"");
+    assert(w != NULL);
+    assert(strstr(w, "\"src\":\"belya\"") != NULL);
+    assert(strstr(w, "\"action\":\"ping\"") != NULL);
+    assert(strstr(w, "\"reply\":\"pong\"") != NULL);
+    free(w);
+
+    /* An unanswered src must degrade to a visible value, never an empty field. */
+    w = belya_mesh_wrap_reply("", "status", "{\"tools_count\":50}");
+    assert(w != NULL);
+    assert(strstr(w, "\"src\":\"unknown\"") != NULL);
+    assert(strstr(w, "\"tools_count\":50") != NULL);
+    free(w);
+
+    printf("  -> Mesh reply attribution PASSED\n");
+}
+
 static char *probe_tool_cb(BelyaAgent *agent, const JsonValue *args) {
     (void)agent;
     (void)args;
@@ -5484,6 +5506,7 @@ int main(void) {
     test_harness_tool_ceiling();
     test_memory_write_failure_is_reported();
     test_export_from_database_transcript();
+    test_mesh_reply_attributes_the_answerer();
     test_harness_tools_and_patches();
     test_telegram_adapter();
     test_preflight_compiler_watchdog();

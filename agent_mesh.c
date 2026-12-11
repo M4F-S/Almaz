@@ -363,7 +363,8 @@ static bool resolve_target_socket(const AgentMesh *mesh, const char *target, cha
     return true;
 }
 
-char *agent_mesh_consult(AgentMesh *mesh, const char *target, const char *action, const char *query_json, int timeout_ms) {
+char *agent_mesh_consult_ex(AgentMesh *mesh, const char *target, const char *action, const char *query_json, int timeout_ms, char *src_out, size_t src_sz) {
+    if (src_out && src_sz > 0) src_out[0] = '\0';
     if (!mesh) return NULL;
 
     char target_sock[108];
@@ -457,6 +458,13 @@ char *agent_mesh_consult(AgentMesh *mesh, const char *target, const char *action
     JsonValue *resp_jv = json_parse(resp_buf);
     if (!resp_jv) return strdup(resp_buf);
 
+    if (src_out && src_sz > 0) {
+        const char *answered_by = json_obj_get_str(resp_jv, "src");
+        if (answered_by && answered_by[0] != '\0') {
+            snprintf(src_out, src_sz, "%s", answered_by);
+        }
+    }
+
     JsonValue *p_val = json_obj_get(resp_jv, "payload");
     char *res = NULL;
     if (p_val) {
@@ -522,4 +530,8 @@ void agent_mesh_free(AgentMesh *mesh) {
 
 const char *agent_mesh_get_socket_path(const AgentMesh *mesh) {
     return mesh ? mesh->socket_path : AGENT_MESH_DEFAULT_SOCK_PATH;
+}
+
+char *agent_mesh_consult(AgentMesh *mesh, const char *target, const char *action, const char *query_json, int timeout_ms) {
+    return agent_mesh_consult_ex(mesh, target, action, query_json, timeout_ms, NULL, 0);
 }
