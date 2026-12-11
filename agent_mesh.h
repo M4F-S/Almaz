@@ -40,6 +40,11 @@ bool agent_mesh_send(AgentMesh *mesh, const char *target, const char *action, co
 // Synchronous request-response pair-programming consultation with peer
 char *agent_mesh_consult(AgentMesh *mesh, const char *target, const char *action, const char *query_json, int timeout_ms);
 
+/* Same call, but also reports which agent answered (the reply envelope's "src").
+ * agent_mesh_consult() drops it and returns the payload alone, which is why a
+ * peer's answer used to arrive with no attribution at all. src_out may be NULL. */
+char *agent_mesh_consult_ex(AgentMesh *mesh, const char *target, const char *action, const char *query_json, int timeout_ms, char *src_out, size_t src_sz);
+
 // Ping peer agent and measure roundtrip time
 bool agent_mesh_ping(AgentMesh *mesh, const char *target, double *out_rtt_ms);
 

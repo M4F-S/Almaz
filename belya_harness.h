@@ -193,6 +193,10 @@ char *belya_harness_slice_ast(BelyaHarness *h, const char *target_symbol, size_t
 char *belya_dispatch_worker_task(BelyaHarness *router_harness, const char *task, const char *target_symbol, const char *test_cmd);
 char *belya_dispatch_worker_speculative(BelyaHarness *router_harness, const char *task, const char *target_symbol, const char *test_cmd, int candidate_count);
 char *belya_mesh_collaborate(BelyaHarness *h, const char *target, const char *action, const char *message);
+
+/* Wrap a peer reply as {"src":...,"action":...,"reply":...} so the caller can
+ * tell which agent answered (the socket envelope carries src; the payload alone does not). */
+char *belya_mesh_wrap_reply(const char *src, const char *action, const char *payload);
 void belya_shadow_worktree_cleanup_all(void);
 bool belya_harness_is_tool_whitelisted(const char *whitelist, const char *tool_name);
 char *belya_agency_dispatch_subagent(BelyaHarness *parent_harness, const char *role_name, const char *task, const char *extra_context);

@@ -3713,24 +3713,42 @@ static char *almaz_mesh_incoming_handler(AgentMesh *mesh, const AgentMeshMessage
     if (!action || strlen(action) == 0) action = "status";
 
     if (strcmp(action, "ping") == 0) {
-        return xstrdup("{\"status\":\"pong\",\"agent\":\"almaz\",\"role\":\"cognitive_twin\",\"version\":\"2.0\"}");
+        return xstrdup("{\"status\":\"pong\",\"src\":\"almaz\",\"agent\":\"almaz\",\"role\":\"cognitive_twin\",\"version\":\"2.0\"}");
     }
 
     if (strcmp(action, "status") == 0) {
         DynString ds = dyn_str_new();
-        dyn_str_appendf(&ds, "{\"agent\":\"almaz\",\"role\":\"cognitive_twin\",\"tools_count\":%zu,\"cwd\":\"%s\"}",
+        dyn_str_appendf(&ds, "{\"src\":\"almaz\",\"agent\":\"almaz\",\"role\":\"cognitive_twin\",\"tools_count\":%zu,\"cwd\":\"%s\"}",
                         h->tool_count, h->cwd[0] != '\0' ? h->cwd : "/opt/almaz");
         return ds.data;
     }
 
     if (strcmp(action, "consult") == 0 || strcmp(action, "ask") == 0) {
         DynString ds = dyn_str_new();
-        dyn_str_appendf(&ds, "{\"response\":\"[Almaz Peer Response]: Consultation acknowledged from '%s'. Cognitive twin online.\",\"source\":\"almaz\"}",
+        dyn_str_appendf(&ds, "{\"src\":\"almaz\",\"response\":\"[Almaz Peer Response]: Consultation acknowledged from '%s'. Cognitive twin online.\",\"source\":\"almaz\"}",
                         msg->source[0] != '\0' ? msg->source : "peer");
         return ds.data;
     }
 
-    return xstrdup("{\"status\":\"ok\",\"agent\":\"almaz\"}");
+    return xstrdup("{\"status\":\"ok\",\"src\":\"almaz\",\"agent\":\"almaz\"}");
+}
+
+/* Wrap a peer's payload with the attribution the contract requires: who answered
+   and which action it was answering. The wire envelope carries "src"; it used to
+   be thrown away when the payload was extracted, so the tool's caller had no idea
+   which agent had replied (acceptance P13). */
+char *belya_mesh_wrap_reply(const char *src, const char *action, const char *payload) {
+    DynString ds = dyn_str_new();
+    dyn_str_appendf(&ds, "{\"src\":\"%s\",\"action\":\"%s\",\"reply\":",
+                    (src && src[0] != '\0') ? src : "unknown",
+                    (action && action[0] != '\0') ? action : "reply");
+    if (payload && payload[0] != '\0') {
+        dyn_str_appendf(&ds, "%s", payload);
+    } else {
+        dyn_str_appendf(&ds, "null");
+    }
+    dyn_str_appendf(&ds, "}");
+    return ds.data;
 }
 
 char *belya_mesh_collaborate(BelyaHarness *h, const char *target, const char *action, const char *message) {
@@ -3747,14 +3765,18 @@ char *belya_mesh_collaborate(BelyaHarness *h, const char *target, const char *ac
     }
     const char *tgt = (target && strlen(target) > 0) ? target : "belya";
     const char *act = (action && strlen(action) > 0) ? action : "consult";
-    char *resp = agent_mesh_consult(h->mesh, tgt, act, message ? message : "{}", 4000);
+    char answered_by[64] = {0};
+    char *resp = agent_mesh_consult_ex(h->mesh, tgt, act, message ? message : "{}", 4000,
+                                       answered_by, sizeof(answered_by));
     if (!resp) {
         DynString ds = dyn_str_new();
         dyn_str_appendf(&ds, "[Agent Mesh IPC]: Peer '%s' offline or did not reply within timeout. Socket: %s",
                         tgt, agent_mesh_get_socket_path(h->mesh));
         return ds.data;
     }
-    return resp;
+    char *wrapped = belya_mesh_wrap_reply(answered_by[0] ? answered_by : tgt, act, resp);
+    free(resp);
+    return wrapped;
 }
 
 static char *tool_mesh_collaborate(BelyaAgent *agent, const JsonValue *args) {
@@ -5502,7 +5524,7 @@ BelyaHarness *belya_harness_init_bounded(BelyaAgent *agent, const char *tools_wh
     json_obj_add(mesh_msg, "description", json_create_string("Message content or code snippet for peer consultation"));
     json_obj_add(mesh_props, "message", mesh_msg);
     json_obj_add(mesh_params, "properties", mesh_props);
-    REGISTER_IF_PERMITTED("mesh_collaborate", "Collaborate with peer agent over Unix domain socket mesh (/tmp/belya_almaz_mesh.sock)", mesh_params, PERM_ALLOW, tool_mesh_collaborate);
+    REGISTER_IF_PERMITTED("mesh_collaborate", "Collaborate with peer agent over Unix domain socket mesh (/run/agent-mesh/<agent>.sock)", mesh_params, PERM_ALLOW, tool_mesh_collaborate);
 
     // Load any previously defined custom tools if whitelist is unrestricted
     if (!tools_whitelist) {
