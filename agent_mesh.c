@@ -308,12 +308,19 @@ bool agent_mesh_start(AgentMesh *mesh) {
     return true;
 }
 
-static bool resolve_target_socket(const AgentMesh *mesh, const char *target, char *out_path, size_t out_max) {
+bool agent_mesh_resolve_target(const AgentMesh *mesh, const char *target, char *out_path, size_t out_max) {
     if (!out_path || out_max < 16) return false;
 
     const char *tgt = (target && strlen(target) > 0) ? target : "peer";
     if (strcmp(tgt, "peer") == 0) {
         tgt = (strcmp(mesh->agent_name, "belya") == 0) ? "almaz" : "belya";
+    }
+
+    /* Reaching ourselves is never a peer exchange. Without this, a name-only
+       target could be satisfied by our own listener and the caller could not tell
+       a real answer from its own echo. */
+    if (strcmp(tgt, mesh->agent_name) == 0) {
+        return false;
     }
 
     // Direct filesystem path
@@ -346,11 +353,13 @@ static bool resolve_target_socket(const AgentMesh *mesh, const char *target, cha
         return true;
     }
 
-    // Check instance custom socket if not self
-    if (mesh->socket_path[0] != '\0' && access(mesh->socket_path, F_OK) == 0) {
-        safe_copy_str(out_path, mesh->socket_path, out_max);
-        return true;
-    }
+    /* Deliberately NO 'fall back to my own socket' branch here. It existed and had
+       no self-check, so an unknown or absent peer resolved to the caller's own
+       listener: every ping was answered by the asker, with its own name in `src`,
+       and an invented peer name was indistinguishable from a real one (P13's
+       negative control). Unreachable targets must fail so the caller is told the
+       peer is offline. The shared-socket case is handled by the is_client branch
+       above, which is the only path that legitimately targets our own endpoint. */
 
     // Check shared mesh.sock
     if (access("/run/agent-mesh/mesh.sock", F_OK) == 0) {
@@ -358,7 +367,10 @@ static bool resolve_target_socket(const AgentMesh *mesh, const char *target, cha
         return true;
     }
 
-    // Default fallback
+    // Last resort: the conventional path for the target, never our own socket.
+    if (mesh->socket_path[0] != '\0' && strcmp(cand1, mesh->socket_path) == 0) {
+        return false;
+    }
     safe_copy_str(out_path, cand1, out_max);
     return true;
 }
@@ -368,7 +380,7 @@ char *agent_mesh_consult_ex(AgentMesh *mesh, const char *target, const char *act
     if (!mesh) return NULL;
 
     char target_sock[108];
-    if (!resolve_target_socket(mesh, target, target_sock, sizeof(target_sock))) {
+    if (!agent_mesh_resolve_target(mesh, target, target_sock, sizeof(target_sock))) {
         return NULL;
     }
 
