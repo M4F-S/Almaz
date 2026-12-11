@@ -28,6 +28,11 @@ typedef char *(*AgentMeshHandlerFn)(AgentMesh *mesh, const AgentMeshMessage *msg
 // Initialize Agent Mesh node ('belya' or 'almaz')
 AgentMesh *agent_mesh_init(const char *agent_name, const char *socket_path);
 
+/* Resolve a peer name (or absolute socket path) to a socket path. Returns false
+ * for our own name or when no peer endpoint can be identified, so a caller is
+ * told the peer is offline instead of being answered by itself. */
+bool agent_mesh_resolve_target(const AgentMesh *mesh, const char *target, char *out_path, size_t out_max);
+
 // Register message callback handler
 void agent_mesh_set_handler(AgentMesh *mesh, AgentMeshHandlerFn handler, void *userdata);
 

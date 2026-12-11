@@ -5451,6 +5451,26 @@ void test_mesh_reply_attributes_the_answerer(void) {
     printf("  -> Mesh reply attribution PASSED\n");
 }
 
+/* P13 (2026-12-11): the resolver's last resort returned the caller's OWN socket,
+   so every ping (including one to a peer that does not exist) was answered by the
+   asker and carried the asker's name in `src`. */
+void test_mesh_never_resolves_to_itself(void) {
+    printf("[Test] Mesh never resolves a target to its own socket...\n");
+
+    AgentMesh *m = agent_mesh_init("almaz", "/tmp/mesh_selftest_almaz.sock");
+    assert(m != NULL);
+
+    char out[108];
+    assert(agent_mesh_resolve_target(m, "almaz", out, sizeof(out)) == false);
+    assert(agent_mesh_resolve_target(m, "belya", out, sizeof(out)) == true);
+    assert(strcmp(out, "/run/agent-mesh/belya.sock") == 0);
+    assert(agent_mesh_resolve_target(m, "/tmp/explicit_peer.sock", out, sizeof(out)) == true);
+    assert(strcmp(out, "/tmp/explicit_peer.sock") == 0);
+
+    agent_mesh_free(m);
+    printf("  -> Mesh self-resolution refused PASSED\n");
+}
+
 static char *probe_tool_cb(BelyaAgent *agent, const JsonValue *args) {
     (void)agent;
     (void)args;
@@ -5507,6 +5527,7 @@ int main(void) {
     test_memory_write_failure_is_reported();
     test_export_from_database_transcript();
     test_mesh_reply_attributes_the_answerer();
+    test_mesh_never_resolves_to_itself();
     test_harness_tools_and_patches();
     test_telegram_adapter();
     test_preflight_compiler_watchdog();
