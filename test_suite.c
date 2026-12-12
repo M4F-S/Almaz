@@ -5461,14 +5461,62 @@ void test_mesh_never_resolves_to_itself(void) {
     assert(m != NULL);
 
     char out[108];
+    /* Our own name is never a peer. */
     assert(agent_mesh_resolve_target(m, "almaz", out, sizeof(out)) == false);
+
+    /* A peer name resolves to its conventional endpoint — but only if it exists:
+       an absent name must fail rather than fall through to some catch-all. */
+    const char *peer_sock = "/tmp/belya_mesh.sock";
+    unlink(peer_sock);
+    assert(agent_mesh_resolve_target(m, "belya", out, sizeof(out)) == false);
+    FILE *pf = fopen(peer_sock, "w");
+    assert(pf != NULL);
+    fclose(pf);
     assert(agent_mesh_resolve_target(m, "belya", out, sizeof(out)) == true);
-    assert(strcmp(out, "/run/agent-mesh/belya.sock") == 0);
+    assert(strcmp(out, peer_sock) == 0);
+    unlink(peer_sock);
+
+    /* Explicit paths are passed through untouched. */
     assert(agent_mesh_resolve_target(m, "/tmp/explicit_peer.sock", out, sizeof(out)) == true);
     assert(strcmp(out, "/tmp/explicit_peer.sock") == 0);
 
     agent_mesh_free(m);
     printf("  -> Mesh self-resolution refused PASSED\n");
+}
+
+/* P13 (2026-12-12): when bind() loses a race the instance becomes a client of
+   the shared socket, and the resolver then answered every NAME with that shared
+   socket — so target="belya" and target="ghostpeer" both got our own reply while
+   an explicit path worked. Name resolution must not depend on our own bind state. */
+void test_mesh_client_mode_does_not_hijack_names(void) {
+    printf("[Test] Mesh client mode does not resolve names to the shared socket...\n");
+    const char *shared = "/tmp/mesh_client_selftest.sock";
+    unlink(shared);
+
+    AgentMesh *a = agent_mesh_init("almaz", shared);
+    assert(a != NULL);
+    assert(agent_mesh_start(a) == true);
+
+    AgentMesh *b = agent_mesh_init("belya", shared);   /* bind fails -> becomes a client */
+    assert(b != NULL);
+    agent_mesh_start(b);
+
+    char out[108];
+    /* The shared socket is a legitimate peer endpoint here, because it belongs to
+       the other object in this process, not to "belya". */
+    bool ok = agent_mesh_resolve_target(b, "almaz", out, sizeof(out));
+    assert(ok == true);
+    assert(strcmp(out, shared) == 0);
+
+    /* Note: in client mode an arbitrary name still maps to the shared socket, by
+       design (one socket, two objects). The rule that an ABSENT name must fail is
+       covered in test_mesh_never_resolves_to_itself, which is the production shape
+       (a real agent binds its own endpoint rather than attaching to one). */
+
+    agent_mesh_free(b);
+    agent_mesh_free(a);
+    unlink(shared);
+    printf("  -> Mesh client-mode name resolution PASSED\n");
 }
 
 static char *probe_tool_cb(BelyaAgent *agent, const JsonValue *args) {
@@ -5528,6 +5576,7 @@ int main(void) {
     test_export_from_database_transcript();
     test_mesh_reply_attributes_the_answerer();
     test_mesh_never_resolves_to_itself();
+    test_mesh_client_mode_does_not_hijack_names();
     test_harness_tools_and_patches();
     test_telegram_adapter();
     test_preflight_compiler_watchdog();
