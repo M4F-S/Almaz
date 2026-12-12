@@ -309,7 +309,7 @@ bool agent_mesh_start(AgentMesh *mesh) {
 }
 
 bool agent_mesh_resolve_target(const AgentMesh *mesh, const char *target, char *out_path, size_t out_max) {
-    if (!out_path || out_max < 16) return false;
+    if (!mesh || !out_path || out_max < 16) return false;
 
     const char *tgt = (target && strlen(target) > 0) ? target : "peer";
     if (strcmp(tgt, "peer") == 0) {
@@ -329,15 +329,7 @@ bool agent_mesh_resolve_target(const AgentMesh *mesh, const char *target, char *
         return true;
     }
 
-    // If running in client mode on a shared socket (e.g. test harness)
-    if (mesh->is_client && mesh->socket_path[0] != '\0') {
-        if (access(mesh->socket_path, F_OK) == 0) {
-            safe_copy_str(out_path, mesh->socket_path, out_max);
-            return true;
-        }
-    }
-
-    // Check dedicated socket in /run/agent-mesh/<target>.sock
+    // Dedicated socket in /run/agent-mesh/<target>.sock
     char cand1[108];
     snprintf(cand1, sizeof(cand1), "/run/agent-mesh/%.80s.sock", tgt);
     if (access(cand1, F_OK) == 0) {
@@ -345,7 +337,7 @@ bool agent_mesh_resolve_target(const AgentMesh *mesh, const char *target, char *
         return true;
     }
 
-    // Check /tmp/<target>_mesh.sock
+    // /tmp/<target>_mesh.sock (single-socket deployments)
     char cand2[108];
     snprintf(cand2, sizeof(cand2), "/tmp/%.80s_mesh.sock", tgt);
     if (access(cand2, F_OK) == 0) {
@@ -353,26 +345,26 @@ bool agent_mesh_resolve_target(const AgentMesh *mesh, const char *target, char *
         return true;
     }
 
-    /* Deliberately NO 'fall back to my own socket' branch here. It existed and had
-       no self-check, so an unknown or absent peer resolved to the caller's own
-       listener: every ping was answered by the asker, with its own name in `src`,
-       and an invented peer name was indistinguishable from a real one (P13's
-       negative control). Unreachable targets must fail so the caller is told the
-       peer is offline. The shared-socket case is handled by the is_client branch
-       above, which is the only path that legitimately targets our own endpoint. */
-
-    // Check shared mesh.sock
-    if (access("/run/agent-mesh/mesh.sock", F_OK) == 0) {
-        safe_copy_str(out_path, "/run/agent-mesh/mesh.sock", out_max);
-        return true;
+    /* Client mode: when bind() lost the race we are attached to a socket someone
+       else created, so a name can legitimately be served by it — but ONLY while
+       that socket is not one of our own conventional paths. Skipping that check
+       is what made target="belya" and target="ghostpeer" return our own reply in
+       production, where the second harness instance was a client of OUR socket. */
+    if (mesh->is_client && mesh->socket_path[0] != '\0' && access(mesh->socket_path, F_OK) == 0) {
+        char own_run[108];
+        char own_tmp[108];
+        snprintf(own_run, sizeof(own_run), "/run/agent-mesh/%.80s.sock", mesh->agent_name);
+        snprintf(own_tmp, sizeof(own_tmp), "/tmp/%.80s_mesh.sock", mesh->agent_name);
+        if (strcmp(mesh->socket_path, own_run) != 0 && strcmp(mesh->socket_path, own_tmp) != 0) {
+            safe_copy_str(out_path, mesh->socket_path, out_max);
+            return true;
+        }
     }
 
-    // Last resort: the conventional path for the target, never our own socket.
-    if (mesh->socket_path[0] != '\0' && strcmp(cand1, mesh->socket_path) == 0) {
-        return false;
-    }
-    safe_copy_str(out_path, cand1, out_max);
-    return true;
+    /* No endpoint for this name. Deliberately no catch-all: /run/agent-mesh/mesh.sock
+       and "my own socket" both used to be reached by any unknown name, which made an
+       invented peer indistinguishable from a real one. The caller reports offline. */
+    return false;
 }
 
 char *agent_mesh_consult_ex(AgentMesh *mesh, const char *target, const char *action, const char *query_json, int timeout_ms, char *src_out, size_t src_sz) {
